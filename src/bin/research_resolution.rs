@@ -1,4 +1,4 @@
-//! Resolution research: Binance spot, Polymarket CLOB books, RTDS oracle, Gamma strike.
+//! Resolution research: Binance spot, Polymarket CLOB books, RTDS oracle, opening-window strike.
 //!
 //! Writes `resolution_research.csv` for the last 3 minutes of each window; on market switch
 //! patches `resolved_correctly` in place for the previous market's rows.
@@ -45,10 +45,6 @@ impl From<CliMarketDuration> for MarketDuration {
 #[command(name = "research_resolution")]
 #[command(about = "Log resolution-window order book vs Binance/oracle/strike")]
 struct Cli {
-    /// Total runtime in minutes
-    #[arg(long, default_value = "120")]
-    duration_minutes: u64,
-
     /// Underlying coin (BTC, ETH, SOL, XRP)
     #[arg(long, default_value = "BTC")]
     coin: String,
@@ -124,35 +120,6 @@ fn now_millis_u128() -> u128 {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_else(|_| Duration::from_secs(0))
         .as_millis()
-}
-
-fn parse_strike_from_question(question: &str) -> Option<f64> {
-    let bytes = question.as_bytes();
-    let mut i = 0usize;
-    while i < bytes.len() {
-        if bytes[i] == b'$' {
-            i += 1;
-            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
-                i += 1;
-            }
-            let start = i;
-            while i < bytes.len()
-                && (bytes[i].is_ascii_digit() || bytes[i] == b',' || bytes[i] == b'.')
-            {
-                i += 1;
-            }
-            if i > start {
-                let s = &question[start..i];
-                let cleaned: String = s.chars().filter(|c| *c != ',').collect();
-                if let Ok(v) = cleaned.parse::<f64>() {
-                    return Some(v);
-                }
-            }
-        } else {
-            i += 1;
-        }
-    }
-    None
 }
 
 fn time_remaining_ms(market: &MarketInfo) -> i64 {
@@ -293,6 +260,11 @@ impl CsvState {
         self.pending_resolved_offsets.clear();
         Ok(())
     }
+
+    fn flush(&mut self) -> Result<()> {
+        self.file.flush()?;
+        Ok(())
+    }
 }
 
 #[tokio::main]
@@ -304,12 +276,10 @@ async fn main() -> Result<()> {
         _ => return Err(anyhow!("Unsupported --coin {coin}. Use BTC, ETH, SOL, or XRP.")),
     }
 
-    let duration = Duration::from_secs(cli.duration_minutes * 60);
     let market_duration: MarketDuration = cli.market_duration.into();
 
     println!("=== Resolution research ===");
     println!("CSV: {CSV_PATH}");
-    println!("Duration: {} minutes", cli.duration_minutes);
     println!("Coin: {coin}");
     println!("Market duration: {:?}\n", cli.market_duration);
 
@@ -325,7 +295,6 @@ async fn main() -> Result<()> {
     });
 
     let gamma = GammaClient::new_default()?;
-    let gamma_debug = gamma.clone();
     let mut manager = MarketManager::new(
         coin.clone(),
         gamma,
@@ -337,19 +306,6 @@ async fn main() -> Result<()> {
     let mut market_change_rx = manager.subscribe_market_changes();
     manager.start().await?;
 
-    // TEMPORARY: dump raw Gamma JSON to locate strike fields for 5m markets (question has no $).
-    let raw_gamma_opt = match market_duration {
-        MarketDuration::FiveMin => gamma_debug.get_current_5m_market(&coin).await?,
-        MarketDuration::FifteenMin => gamma_debug.get_current_15m_market(&coin).await?,
-    };
-    match raw_gamma_opt {
-        Some(m) => match serde_json::to_string_pretty(&m) {
-            Ok(s) => eprintln!("[debug] raw Gamma market JSON:\n{s}"),
-            Err(e) => eprintln!("[debug] serde_json::to_string_pretty failed: {e}"),
-        },
-        None => eprintln!("[debug] no current Gamma market for raw JSON dump"),
-    };
-
     let manager = Arc::new(manager);
 
     let mut csv = CsvState::open_append()?;
@@ -357,17 +313,20 @@ async fn main() -> Result<()> {
     let mut books: std::collections::HashMap<String, OrderbookSnapshot> =
         std::collections::HashMap::new();
 
-    let deadline = tokio::time::Instant::now() + duration;
     let mut summary_tick = tokio::time::interval(Duration::from_secs(30));
 
     let mut rows_collected: u64 = 0;
     let mut last_dislocation: Option<f64> = None;
     let mut last_oracle_price: f64 = 0.0;
+    #[allow(unused_assignments)]
     let mut last_oracle_gap: Option<f64> = None;
+    let mut last_binance_price: f64 = 0.0;
     let mut last_time_remaining_ms: Option<i64> = None;
     let mut last_yes_mid_obs: f64 = 0.0;
     let mut last_no_mid_obs: f64 = 0.0;
-    // Strike used for rows in the active window (from Gamma question).
+    // First oracle price while time_remaining_ms is in 280_000..=300_000; reset on market_change.
+    let mut strike_price: Option<f64> = None;
+    // Strike used for resolved_correctly patching for the active market.
     let mut last_row_strike: Option<f64> = None;
 
     summary_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -375,22 +334,58 @@ async fn main() -> Result<()> {
 
     loop {
         tokio::select! {
-            _ = tokio::time::sleep_until(deadline) => {
-                break;
+            _ = tokio::signal::ctrl_c() => {
+                csv.flush()?;
+                let final_binance = *binance_rx.borrow();
+                let strike = last_row_strike.unwrap_or(f64::NAN);
+                let pending = csv.pending_resolved_offsets.len();
+                if final_binance > 0.0 && strike.is_finite() && pending > 0 {
+                    let rc = compute_resolved_correctly(
+                        final_binance,
+                        strike,
+                        last_yes_mid_obs,
+                        last_no_mid_obs,
+                    );
+                    csv.patch_resolved(rc)?;
+                    eprintln!(
+                        "Ctrl+C: patched resolved_correctly={rc} (rows_patched={pending})"
+                    );
+                }
+                println!("Total rows collected: {rows_collected}");
+                return Ok(());
             }
 
             _ = summary_tick.tick() => {
                 let tr = last_time_remaining_ms.map(|v| format!("{v} ms")).unwrap_or_else(|| "N/A".to_string());
                 let dis = last_dislocation.map(|v| format!("{v:.6}")).unwrap_or_else(|| "N/A".to_string());
-                let og = last_oracle_gap.map(|v| format!("{v:.4}")).unwrap_or_else(|| "N/A".to_string());
+                let bp = if last_binance_price > 0.0 {
+                    format!("{:.4}", last_binance_price)
+                } else {
+                    "N/A".to_string()
+                };
+                let op = if last_oracle_price > 0.0 {
+                    format!("{:.4}", last_oracle_price)
+                } else {
+                    "N/A".to_string()
+                };
                 println!(
-                    "[summary] time_remaining_ms={tr} | dislocation={dis} | oracle_gap={og} | rows={rows_collected}"
+                    "[summary] time_remaining_ms={tr} | dislocation={dis} | binance_price={bp} | oracle_price={op} | rows={rows_collected}"
                 );
             }
 
             op = oracle_rx.recv() => {
                 match op {
-                    Ok(p) if p > 0.0 => last_oracle_price = p,
+                    Ok(p) if p > 0.0 => {
+                        last_oracle_price = p;
+                        if strike_price.is_none() {
+                            if let Some(m) = manager.current_market().await {
+                                let tr = time_remaining_ms(&m);
+                                if (280_000..=300_000).contains(&tr) {
+                                    strike_price = Some(p);
+                                }
+                            }
+                        }
+                    }
                     Ok(_) => {}
                     Err(broadcast::error::RecvError::Lagged(_)) => continue,
                     Err(broadcast::error::RecvError::Closed) => break,
@@ -417,14 +412,10 @@ async fn main() -> Result<()> {
                     csv.pending_resolved_offsets.clear();
                 }
                 books.clear();
+                strike_price = None;
                 last_row_strike = None;
                 last_yes_mid_obs = 0.0;
                 last_no_mid_obs = 0.0;
-                if let Some(m) = manager.current_market().await {
-                    if parse_strike_from_question(&m.question).is_none() {
-                        eprintln!("Warning: could not parse strike from question: {}", m.question);
-                    }
-                }
             }
 
             snap = book_rx.recv() => {
@@ -439,10 +430,6 @@ async fn main() -> Result<()> {
                     None => continue,
                 };
 
-                let Some(strike) = parse_strike_from_question(&market.question) else {
-                    continue;
-                };
-
                 books.insert(snap.asset_id.clone(), snap);
                 let Some(up_id) = market.up_token().map(|s| s.to_string()) else { continue };
                 let Some(dn_id) = market.down_token().map(|s| s.to_string()) else { continue };
@@ -451,15 +438,27 @@ async fn main() -> Result<()> {
 
                 let tr_ms = time_remaining_ms(&market);
                 last_time_remaining_ms = Some(tr_ms);
+
+                let binance_price = *binance_rx.borrow();
+                let oracle_price = last_oracle_price;
+                last_binance_price = binance_price;
+                last_oracle_gap = if binance_price > 0.0 && oracle_price > 0.0 {
+                    Some(binance_price - oracle_price)
+                } else {
+                    None
+                };
+
                 if tr_ms > 180_000 || tr_ms < 0 {
                     continue;
                 }
 
-                let binance_price = *binance_rx.borrow();
-                let oracle_price = last_oracle_price;
                 if binance_price <= 0.0 || oracle_price <= 0.0 {
                     continue;
                 }
+
+                let Some(strike) = strike_price else {
+                    continue;
+                };
 
                 let yes_bid = best_bid(yes_book);
                 let yes_ask = best_ask(yes_book);
@@ -478,11 +477,10 @@ async fn main() -> Result<()> {
 
                 let fair_value_yes = if binance_price > strike { 1.0 } else { 0.0 };
                 let dislocation = fair_value_yes - yes_mid;
-                let oracle_gap = binance_price - oracle_price;
+                let oracle_gap = last_oracle_gap.unwrap_or_else(|| binance_price - oracle_price);
                 let binance_vs_strike = binance_price - strike;
 
                 last_dislocation = Some(dislocation);
-                last_oracle_gap = Some(oracle_gap);
 
                 let ts = now_millis_u128();
                 csv.write_row(
