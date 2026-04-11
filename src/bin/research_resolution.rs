@@ -147,24 +147,6 @@ fn ask_liquidity_top(snapshot: &OrderbookSnapshot) -> f64 {
     snapshot.asks.first().map(|a| a.size).unwrap_or(0.0)
 }
 
-/// `resolved_correctly`: at resolution, YES wins iff `final_binance >= strike`; the market was
-/// "right" if the last observed mid on the winning side was above 0.5 (same as comparing that
-/// side to the stored per-row `fair_value_yes` recomputed from final vs strike, not the stale
-/// snapshot-time `fair_value_yes` in each `CsvRow`).
-fn compute_resolved_correctly(
-    final_binance: f64,
-    strike: f64,
-    last_yes_mid: f64,
-    last_no_mid: f64,
-) -> bool {
-    let yes_won = final_binance >= strike;
-    if yes_won {
-        last_yes_mid > 0.5
-    } else {
-        last_no_mid > 0.5
-    }
-}
-
 /// One CSV data row for the active market; `resolved_correctly` is filled when the market is flushed.
 #[derive(Debug, Clone)]
 struct CsvRow {
@@ -254,20 +236,30 @@ impl CsvState {
         final_binance: f64,
         strike: f64,
         last_yes_mid: f64,
-        last_no_mid: f64,
     ) -> Result<Option<(bool, usize)>> {
         let n = self.pending_rows.len();
         if n == 0 {
             return Ok(None);
         }
         if final_binance > 0.0 && strike.is_finite() {
-            let rc = compute_resolved_correctly(final_binance, strike, last_yes_mid, last_no_mid);
+            let yes_won = final_binance >= strike;
+            let book_said_yes = last_yes_mid > 0.5;
+            let resolved_correctly = yes_won == book_said_yes;
+            eprintln!(
+                "DEBUG flush: final_binance={} strike={} yes_won={} last_yes_mid={} book_said_yes={} resolved_correctly={}",
+                final_binance,
+                strike,
+                yes_won,
+                last_yes_mid,
+                book_said_yes,
+                resolved_correctly
+            );
             let rows = std::mem::take(&mut self.pending_rows);
             for row in &rows {
-                self.write_resolved_row(row, rc)?;
+                self.write_resolved_row(row, resolved_correctly)?;
             }
             self.file.flush()?;
-            return Ok(Some((rc, n)));
+            return Ok(Some((resolved_correctly, n)));
         }
         self.pending_rows.clear();
         Ok(None)
@@ -330,7 +322,6 @@ async fn main() -> Result<()> {
     let mut last_binance_price: f64 = 0.0;
     let mut last_time_remaining_ms: Option<i64> = None;
     let mut last_yes_mid_obs: f64 = 0.0;
-    let mut last_no_mid_obs: f64 = 0.0;
     // First oracle price while time_remaining_ms is in 280_000..=300_000; reset on market_change.
     let mut strike_price: Option<f64> = None;
     // Strike used when flushing pending CSV rows for the active market.
@@ -344,12 +335,7 @@ async fn main() -> Result<()> {
             _ = tokio::signal::ctrl_c() => {
                 let final_binance = *binance_rx.borrow();
                 let strike = last_row_strike.unwrap_or(f64::NAN);
-                match csv.flush_pending_rows(
-                    final_binance,
-                    strike,
-                    last_yes_mid_obs,
-                    last_no_mid_obs,
-                )? {
+                match csv.flush_pending_rows(final_binance, strike, last_yes_mid_obs)? {
                     Some((rc, n)) => {
                         eprintln!("Ctrl+C: wrote resolved_correctly={rc} (rows={n})");
                     }
@@ -404,12 +390,7 @@ async fn main() -> Result<()> {
                 };
                 let final_binance = *binance_rx.borrow();
                 let strike = last_row_strike.unwrap_or(f64::NAN);
-                match csv.flush_pending_rows(
-                    final_binance,
-                    strike,
-                    last_yes_mid_obs,
-                    last_no_mid_obs,
-                ) {
+                match csv.flush_pending_rows(final_binance, strike, last_yes_mid_obs) {
                     Ok(Some((rc, n))) => {
                         eprintln!(
                             "Market change {old_slug}: wrote resolved_correctly={rc} (rows={n})"
@@ -424,7 +405,6 @@ async fn main() -> Result<()> {
                 strike_price = None;
                 last_row_strike = None;
                 last_yes_mid_obs = 0.0;
-                last_no_mid_obs = 0.0;
             }
 
             snap = book_rx.recv() => {
@@ -477,7 +457,6 @@ async fn main() -> Result<()> {
                 let yes_mid = yes_book.mid_price();
                 let no_mid = no_book.mid_price();
                 last_yes_mid_obs = yes_mid;
-                last_no_mid_obs = no_mid;
 
                 let spread_yes = yes_ask - yes_bid;
                 let spread_no = no_ask - no_bid;
@@ -524,7 +503,7 @@ async fn main() -> Result<()> {
     let final_binance = *binance_rx.borrow();
     let strike = last_row_strike.unwrap_or(f64::NAN);
     if let Some((rc, n)) =
-        csv.flush_pending_rows(final_binance, strike, last_yes_mid_obs, last_no_mid_obs)?
+        csv.flush_pending_rows(final_binance, strike, last_yes_mid_obs)?
     {
         eprintln!("Shutdown: wrote resolved_correctly={rc} (rows={n})");
     }
