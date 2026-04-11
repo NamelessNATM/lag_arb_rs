@@ -147,15 +147,18 @@ fn ask_liquidity_top(snapshot: &OrderbookSnapshot) -> f64 {
     snapshot.asks.first().map(|a| a.size).unwrap_or(0.0)
 }
 
-/// `resolved_correctly`: last observation's winning-side mid vs 0.5 (see module docs).
+/// `resolved_correctly`: at resolution, YES wins iff `final_binance >= strike`; the market was
+/// "right" if the last observed mid on the winning side was above 0.5 (same as comparing that
+/// side to the stored per-row `fair_value_yes` recomputed from final vs strike, not the stale
+/// snapshot-time `fair_value_yes` in each `CsvRow`).
 fn compute_resolved_correctly(
     final_binance: f64,
     strike: f64,
     last_yes_mid: f64,
     last_no_mid: f64,
 ) -> bool {
-    let up_should_win = final_binance > strike;
-    if up_should_win {
+    let yes_won = final_binance >= strike;
+    if yes_won {
         last_yes_mid > 0.5
     } else {
         last_no_mid > 0.5
@@ -258,7 +261,13 @@ impl CsvState {
             return Ok(None);
         }
         if final_binance > 0.0 && strike.is_finite() {
+            let yes_won = final_binance >= strike;
             let rc = compute_resolved_correctly(final_binance, strike, last_yes_mid, last_no_mid);
+            eprintln!(
+                "flush_pending_rows: final_binance={final_binance:.8} strike={strike:.8} \
+                 yes_won(final_binance>=strike)={yes_won} last_yes_mid={last_yes_mid:.8} \
+                 last_no_mid={last_no_mid:.8} resolved_correctly={rc}"
+            );
             let rows = std::mem::take(&mut self.pending_rows);
             for row in &rows {
                 self.write_resolved_row(row, rc)?;
@@ -481,7 +490,7 @@ async fn main() -> Result<()> {
                 let yes_ask_liquidity = ask_liquidity_top(yes_book);
                 let no_ask_liquidity = ask_liquidity_top(no_book);
 
-                let fair_value_yes = if binance_price > strike { 1.0 } else { 0.0 };
+                let fair_value_yes = if binance_price >= strike { 1.0 } else { 0.0 };
                 let dislocation = fair_value_yes - yes_mid;
                 let oracle_gap = last_oracle_gap.unwrap_or_else(|| binance_price - oracle_price);
                 let binance_vs_strike = binance_price - strike;
