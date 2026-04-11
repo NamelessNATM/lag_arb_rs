@@ -18,7 +18,7 @@ use chrono::Utc;
 use tokio::sync::{broadcast, mpsc};
 
 use lag_arb_rs::binance::{BinanceClient, BinanceTick};
-use lag_arb_rs::polymarket::{GammaClient, MarketManager, OrderbookSnapshot};
+use lag_arb_rs::polymarket::{GammaClient, MarketDuration, MarketManager, OrderbookSnapshot};
 
 use serde::Serialize;
 
@@ -145,7 +145,13 @@ async fn main() -> Result<()> {
     });
 
     // Polymarket CLOB BTC 15-min
-    let mut manager = MarketManager::new(COIN.to_string(), gamma.clone(), 30, true);
+    let mut manager = MarketManager::new(
+        COIN.to_string(),
+        gamma.clone(),
+        MarketDuration::FifteenMin,
+        30,
+        true,
+    );
     let book_rx = manager.subscribe_books();
     manager.start().await?;
     let manager = std::sync::Arc::new(manager);

@@ -1,0 +1,528 @@
+//! Resolution research: Binance spot, Polymarket CLOB books, RTDS oracle, Gamma strike.
+//!
+//! Writes `resolution_research.csv` for the last 3 minutes of each window; on market switch
+//! patches `resolved_correctly` in place for the previous market's rows.
+
+use std::fs::OpenOptions;
+use std::io::{Seek, SeekFrom, Write};
+use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use anyhow::{anyhow, Result};
+use chrono::Utc;
+use clap::{Parser, ValueEnum};
+use futures_util::StreamExt;
+use serde::Deserialize;
+use tokio::sync::{broadcast, watch};
+use tokio_tungstenite::{connect_async, tungstenite::Message};
+
+use lag_arb_rs::oracle::OracleClient;
+use lag_arb_rs::polymarket::{
+    GammaClient, MarketDuration, MarketInfo, MarketManager, OrderbookSnapshot,
+};
+
+const CSV_PATH: &str = "resolution_research.csv";
+const RESOLVED_PLACEHOLDER: &[u8; 5] = b"     ";
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq, ValueEnum)]
+enum CliMarketDuration {
+    #[value(name = "5m")]
+    FiveM,
+    #[value(name = "15m")]
+    FifteenM,
+}
+
+impl From<CliMarketDuration> for MarketDuration {
+    fn from(v: CliMarketDuration) -> Self {
+        match v {
+            CliMarketDuration::FiveM => MarketDuration::FiveMin,
+            CliMarketDuration::FifteenM => MarketDuration::FifteenMin,
+        }
+    }
+}
+
+#[derive(Parser, Debug)]
+#[command(name = "research_resolution")]
+#[command(about = "Log resolution-window order book vs Binance/oracle/strike")]
+struct Cli {
+    /// Total runtime in minutes
+    #[arg(long, default_value = "120")]
+    duration_minutes: u64,
+
+    /// Underlying coin (BTC, ETH, SOL, XRP)
+    #[arg(long, default_value = "BTC")]
+    coin: String,
+
+    /// Polymarket intraday cadence
+    #[arg(long, value_enum, default_value = "5m")]
+    market_duration: CliMarketDuration,
+}
+
+#[derive(Debug, Deserialize)]
+struct BinanceTradeMessage {
+    #[serde(rename = "p")]
+    price: String,
+}
+
+fn binance_stream_symbol(coin: &str) -> String {
+    match coin.to_uppercase().as_str() {
+        "BTC" => "btcusdt".to_string(),
+        "ETH" => "ethusdt".to_string(),
+        "SOL" => "solusdt".to_string(),
+        "XRP" => "xrpusdt".to_string(),
+        other => format!("{}usdt", other.to_lowercase()),
+    }
+}
+
+/// Stream every Binance trade price into `tx` (watch channel).
+async fn binance_price_feed(coin: &str, tx: watch::Sender<f64>) {
+    let sym = binance_stream_symbol(coin);
+    let url = format!("wss://stream.binance.com:9443/ws/{}@trade", sym);
+    let mut backoff: u64 = 1;
+    loop {
+        match connect_async(&url).await {
+            Ok((ws, _)) => {
+                backoff = 1;
+                let (_write, mut read) = ws.split();
+                while let Some(msg) = read.next().await {
+                    match msg {
+                        Ok(Message::Text(text)) => {
+                            if let Ok(msg) = serde_json::from_str::<BinanceTradeMessage>(&text) {
+                                if let Ok(p) = msg.price.parse::<f64>() {
+                                    if p > 0.0 {
+                                        let _ = tx.send(p);
+                                    }
+                                }
+                            }
+                        }
+                        Ok(Message::Binary(bin)) => {
+                            if let Ok(text) = String::from_utf8(bin) {
+                                if let Ok(msg) = serde_json::from_str::<BinanceTradeMessage>(&text) {
+                                    if let Ok(p) = msg.price.parse::<f64>() {
+                                        if p > 0.0 {
+                                            let _ = tx.send(p);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        Ok(Message::Close(_)) | Err(_) => break,
+                        _ => {}
+                    }
+                }
+            }
+            Err(e) => eprintln!("Binance connect failed ({url}): {e}"),
+        }
+        eprintln!("Binance reconnecting in {backoff}s...");
+        tokio::time::sleep(Duration::from_secs(backoff)).await;
+        backoff = (backoff * 2).min(60);
+    }
+}
+
+fn now_millis_u128() -> u128 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_else(|_| Duration::from_secs(0))
+        .as_millis()
+}
+
+fn parse_strike_from_question(question: &str) -> Option<f64> {
+    let bytes = question.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'$' {
+            i += 1;
+            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            let start = i;
+            while i < bytes.len()
+                && (bytes[i].is_ascii_digit() || bytes[i] == b',' || bytes[i] == b'.')
+            {
+                i += 1;
+            }
+            if i > start {
+                let s = &question[start..i];
+                let cleaned: String = s.chars().filter(|c| *c != ',').collect();
+                if let Ok(v) = cleaned.parse::<f64>() {
+                    return Some(v);
+                }
+            }
+        } else {
+            i += 1;
+        }
+    }
+    None
+}
+
+fn time_remaining_ms(market: &MarketInfo) -> i64 {
+    let Some(end_ts) = market.end_timestamp() else {
+        return -1;
+    };
+    let now_ts = Utc::now().timestamp();
+    let remaining = end_ts - now_ts;
+    if remaining <= 0 {
+        0
+    } else {
+        remaining * 1000
+    }
+}
+
+fn best_bid(snapshot: &OrderbookSnapshot) -> f64 {
+    snapshot.bids.first().map(|b| b.price).unwrap_or(0.0)
+}
+
+fn best_ask(snapshot: &OrderbookSnapshot) -> f64 {
+    snapshot.asks.first().map(|a| a.price).unwrap_or(1.0)
+}
+
+fn ask_liquidity_top(snapshot: &OrderbookSnapshot) -> f64 {
+    snapshot.asks.first().map(|a| a.size).unwrap_or(0.0)
+}
+
+/// `resolved_correctly`: last observation's winning-side mid vs 0.5 (see module docs).
+fn compute_resolved_correctly(
+    final_binance: f64,
+    strike: f64,
+    last_yes_mid: f64,
+    last_no_mid: f64,
+) -> bool {
+    let up_should_win = final_binance > strike;
+    if up_should_win {
+        last_yes_mid > 0.5
+    } else {
+        last_no_mid > 0.5
+    }
+}
+
+fn resolved_bytes(v: bool) -> &'static [u8; 5] {
+    if v {
+        b"true "
+    } else {
+        b"false"
+    }
+}
+
+struct CsvState {
+    file: std::fs::File,
+    /// Absolute file offsets of the 5-byte `resolved_correctly` placeholder for the active market.
+    pending_resolved_offsets: Vec<u64>,
+}
+
+impl CsvState {
+    fn open_append() -> Result<Self> {
+        let path = CSV_PATH;
+        let exists = std::path::Path::new(path).exists();
+        let mut file = OpenOptions::new().create(true).append(true).open(path)?;
+        if !exists {
+            writeln!(
+                file,
+                "timestamp_ms,market_slug,time_remaining_ms,strike_price,binance_price,oracle_price,oracle_gap,binance_vs_strike,yes_mid,no_mid,yes_ask,no_ask,yes_bid,no_bid,spread_yes,spread_no,yes_ask_liquidity,no_ask_liquidity,fair_value_yes,dislocation,resolved_correctly"
+            )?;
+            file.flush()?;
+        }
+        Ok(Self {
+            file,
+            pending_resolved_offsets: Vec::new(),
+        })
+    }
+
+    fn write_row(
+        &mut self,
+        timestamp_ms: u128,
+        market_slug: &str,
+        time_remaining_ms: i64,
+        strike_price: f64,
+        binance_price: f64,
+        oracle_price: f64,
+        oracle_gap: f64,
+        binance_vs_strike: f64,
+        yes_mid: f64,
+        no_mid: f64,
+        yes_ask: f64,
+        no_ask: f64,
+        yes_bid: f64,
+        no_bid: f64,
+        spread_yes: f64,
+        spread_no: f64,
+        yes_ask_liquidity: f64,
+        no_ask_liquidity: f64,
+        fair_value_yes: f64,
+        dislocation: f64,
+    ) -> Result<()> {
+        let resolved_pos = self.file.stream_position()?;
+        let line = format!(
+            "{},{},{},{:.8},{:.8},{:.8},{:.8},{:.8},{:.8},{:.8},{:.8},{:.8},{:.8},{:.8},{:.8},{:.8},{:.8},{:.8},{:.8},{:.8},",
+            timestamp_ms,
+            market_slug,
+            time_remaining_ms,
+            strike_price,
+            binance_price,
+            oracle_price,
+            oracle_gap,
+            binance_vs_strike,
+            yes_mid,
+            no_mid,
+            yes_ask,
+            no_ask,
+            yes_bid,
+            no_bid,
+            spread_yes,
+            spread_no,
+            yes_ask_liquidity,
+            no_ask_liquidity,
+            fair_value_yes,
+            dislocation,
+        );
+        self.file.write_all(line.as_bytes())?;
+        self.file.write_all(RESOLVED_PLACEHOLDER)?;
+        writeln!(self.file)?;
+        self.file.flush()?;
+        self.pending_resolved_offsets
+            .push(resolved_pos + line.len() as u64);
+        Ok(())
+    }
+
+    fn patch_resolved(&mut self, value: bool) -> Result<()> {
+        let patch = resolved_bytes(value);
+        for &off in &self.pending_resolved_offsets {
+            self.file.seek(SeekFrom::Start(off))?;
+            self.file.write_all(patch)?;
+        }
+        self.file.flush()?;
+        self.pending_resolved_offsets.clear();
+        Ok(())
+    }
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    let cli = Cli::parse();
+    let coin = cli.coin.to_uppercase();
+    match coin.as_str() {
+        "BTC" | "ETH" | "SOL" | "XRP" => {}
+        _ => return Err(anyhow!("Unsupported --coin {coin}. Use BTC, ETH, SOL, or XRP.")),
+    }
+
+    let duration = Duration::from_secs(cli.duration_minutes * 60);
+    let market_duration: MarketDuration = cli.market_duration.into();
+
+    println!("=== Resolution research ===");
+    println!("CSV: {CSV_PATH}");
+    println!("Duration: {} minutes", cli.duration_minutes);
+    println!("Coin: {coin}");
+    println!("Market duration: {:?}\n", cli.market_duration);
+
+    let (binance_tx, binance_rx) = watch::channel(0.0f64);
+    let coin_bin = coin.clone();
+    tokio::spawn(async move {
+        binance_price_feed(&coin_bin, binance_tx).await;
+    });
+
+    let (oracle_client, mut oracle_rx) = OracleClient::new(&coin);
+    tokio::spawn(async move {
+        oracle_client.run().await;
+    });
+
+    let gamma = GammaClient::new_default()?;
+    let gamma_debug = gamma.clone();
+    let mut manager = MarketManager::new(
+        coin.clone(),
+        gamma,
+        market_duration,
+        15,
+        true,
+    );
+    let mut book_rx = manager.subscribe_books();
+    let mut market_change_rx = manager.subscribe_market_changes();
+    manager.start().await?;
+
+    // TEMPORARY: dump raw Gamma JSON to locate strike fields for 5m markets (question has no $).
+    let raw_gamma_opt = match market_duration {
+        MarketDuration::FiveMin => gamma_debug.get_current_5m_market(&coin).await?,
+        MarketDuration::FifteenMin => gamma_debug.get_current_15m_market(&coin).await?,
+    };
+    match raw_gamma_opt {
+        Some(m) => match serde_json::to_string_pretty(&m) {
+            Ok(s) => eprintln!("[debug] raw Gamma market JSON:\n{s}"),
+            Err(e) => eprintln!("[debug] serde_json::to_string_pretty failed: {e}"),
+        },
+        None => eprintln!("[debug] no current Gamma market for raw JSON dump"),
+    };
+
+    let manager = Arc::new(manager);
+
+    let mut csv = CsvState::open_append()?;
+
+    let mut books: std::collections::HashMap<String, OrderbookSnapshot> =
+        std::collections::HashMap::new();
+
+    let deadline = tokio::time::Instant::now() + duration;
+    let mut summary_tick = tokio::time::interval(Duration::from_secs(30));
+
+    let mut rows_collected: u64 = 0;
+    let mut last_dislocation: Option<f64> = None;
+    let mut last_oracle_price: f64 = 0.0;
+    let mut last_oracle_gap: Option<f64> = None;
+    let mut last_time_remaining_ms: Option<i64> = None;
+    let mut last_yes_mid_obs: f64 = 0.0;
+    let mut last_no_mid_obs: f64 = 0.0;
+    // Strike used for rows in the active window (from Gamma question).
+    let mut last_row_strike: Option<f64> = None;
+
+    summary_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    summary_tick.tick().await;
+
+    loop {
+        tokio::select! {
+            _ = tokio::time::sleep_until(deadline) => {
+                break;
+            }
+
+            _ = summary_tick.tick() => {
+                let tr = last_time_remaining_ms.map(|v| format!("{v} ms")).unwrap_or_else(|| "N/A".to_string());
+                let dis = last_dislocation.map(|v| format!("{v:.6}")).unwrap_or_else(|| "N/A".to_string());
+                let og = last_oracle_gap.map(|v| format!("{v:.4}")).unwrap_or_else(|| "N/A".to_string());
+                println!(
+                    "[summary] time_remaining_ms={tr} | dislocation={dis} | oracle_gap={og} | rows={rows_collected}"
+                );
+            }
+
+            op = oracle_rx.recv() => {
+                match op {
+                    Ok(p) if p > 0.0 => last_oracle_price = p,
+                    Ok(_) => {}
+                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(broadcast::error::RecvError::Closed) => break,
+                }
+            }
+
+            mc = market_change_rx.recv() => {
+                let (old_slug, _new_slug) = match mc {
+                    Ok(v) => v,
+                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(broadcast::error::RecvError::Closed) => break,
+                };
+                let final_binance = *binance_rx.borrow();
+                let strike = last_row_strike.unwrap_or(f64::NAN);
+                let pending = csv.pending_resolved_offsets.len();
+                if final_binance > 0.0 && strike.is_finite() && pending > 0 {
+                    let rc = compute_resolved_correctly(final_binance, strike, last_yes_mid_obs, last_no_mid_obs);
+                    if let Err(e) = csv.patch_resolved(rc) {
+                        eprintln!("Failed to patch resolved_correctly for {old_slug}: {e}");
+                    } else {
+                        eprintln!("Market change {old_slug}: patched resolved_correctly={rc} (rows_patched={pending})");
+                    }
+                } else {
+                    csv.pending_resolved_offsets.clear();
+                }
+                books.clear();
+                last_row_strike = None;
+                last_yes_mid_obs = 0.0;
+                last_no_mid_obs = 0.0;
+                if let Some(m) = manager.current_market().await {
+                    if parse_strike_from_question(&m.question).is_none() {
+                        eprintln!("Warning: could not parse strike from question: {}", m.question);
+                    }
+                }
+            }
+
+            snap = book_rx.recv() => {
+                let snap = match snap {
+                    Ok(v) => v,
+                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(broadcast::error::RecvError::Closed) => break,
+                };
+
+                let market = match manager.current_market().await {
+                    Some(m) => m,
+                    None => continue,
+                };
+
+                let Some(strike) = parse_strike_from_question(&market.question) else {
+                    continue;
+                };
+
+                books.insert(snap.asset_id.clone(), snap);
+                let Some(up_id) = market.up_token().map(|s| s.to_string()) else { continue };
+                let Some(dn_id) = market.down_token().map(|s| s.to_string()) else { continue };
+                let Some(yes_book) = books.get(&up_id) else { continue };
+                let Some(no_book) = books.get(&dn_id) else { continue };
+
+                let tr_ms = time_remaining_ms(&market);
+                last_time_remaining_ms = Some(tr_ms);
+                if tr_ms > 180_000 || tr_ms < 0 {
+                    continue;
+                }
+
+                let binance_price = *binance_rx.borrow();
+                let oracle_price = last_oracle_price;
+                if binance_price <= 0.0 || oracle_price <= 0.0 {
+                    continue;
+                }
+
+                let yes_bid = best_bid(yes_book);
+                let yes_ask = best_ask(yes_book);
+                let no_bid = best_bid(no_book);
+                let no_ask = best_ask(no_book);
+
+                let yes_mid = yes_book.mid_price();
+                let no_mid = no_book.mid_price();
+                last_yes_mid_obs = yes_mid;
+                last_no_mid_obs = no_mid;
+
+                let spread_yes = yes_ask - yes_bid;
+                let spread_no = no_ask - no_bid;
+                let yes_ask_liquidity = ask_liquidity_top(yes_book);
+                let no_ask_liquidity = ask_liquidity_top(no_book);
+
+                let fair_value_yes = if binance_price > strike { 1.0 } else { 0.0 };
+                let dislocation = fair_value_yes - yes_mid;
+                let oracle_gap = binance_price - oracle_price;
+                let binance_vs_strike = binance_price - strike;
+
+                last_dislocation = Some(dislocation);
+                last_oracle_gap = Some(oracle_gap);
+
+                let ts = now_millis_u128();
+                csv.write_row(
+                    ts,
+                    &market.slug,
+                    tr_ms,
+                    strike,
+                    binance_price,
+                    oracle_price,
+                    oracle_gap,
+                    binance_vs_strike,
+                    yes_mid,
+                    no_mid,
+                    yes_ask,
+                    no_ask,
+                    yes_bid,
+                    no_bid,
+                    spread_yes,
+                    spread_no,
+                    yes_ask_liquidity,
+                    no_ask_liquidity,
+                    fair_value_yes,
+                    dislocation,
+                )?;
+                last_row_strike = Some(strike);
+                rows_collected += 1;
+            }
+        }
+    }
+
+    // Final patch for the last active market (no market_change at shutdown).
+    let final_binance = *binance_rx.borrow();
+    let strike = last_row_strike.unwrap_or(f64::NAN);
+    let pending = csv.pending_resolved_offsets.len();
+    if final_binance > 0.0 && strike.is_finite() && pending > 0 {
+        let rc = compute_resolved_correctly(final_binance, strike, last_yes_mid_obs, last_no_mid_obs);
+        csv.patch_resolved(rc)?;
+        eprintln!("Shutdown: patched resolved_correctly={rc} (rows_patched={pending})");
+    }
+
+    println!("Done. Rows written this session: {rows_collected}");
+    Ok(())
+}

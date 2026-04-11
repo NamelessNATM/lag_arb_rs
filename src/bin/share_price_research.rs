@@ -25,7 +25,7 @@
     use tokio::sync::{broadcast, mpsc};
 
     use lag_arb_rs::binance::{BinanceClient, BinanceTick};
-    use lag_arb_rs::polymarket::{GammaClient, MarketManager, OrderbookSnapshot};
+    use lag_arb_rs::polymarket::{GammaClient, MarketDuration, MarketManager, OrderbookSnapshot};
 
     use serde::Serialize;
 
@@ -190,7 +190,13 @@ const SIGNAL_WINDOW_MS: u128 = 2000;
 
             // --- Polymarket CLOB WS via MarketManager for this coin ---
             let gamma_clone = gamma.clone();
-            let mut manager = MarketManager::new(coin.to_string(), gamma_clone, 30, true);
+            let mut manager = MarketManager::new(
+                coin.to_string(),
+                gamma_clone,
+                MarketDuration::FifteenMin,
+                30,
+                true,
+            );
             let book_rx = manager.subscribe_books();
             manager.start().await?;
 

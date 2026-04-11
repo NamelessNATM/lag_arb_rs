@@ -1,4 +1,4 @@
-use lag_arb_rs::polymarket::{GammaClient, MarketManager};
+use lag_arb_rs::polymarket::{GammaClient, MarketDuration, MarketManager};
 
 /// Integration test: start a real MarketManager for ETH, subscribe to the
 /// orderbook broadcast channel, and assert that we receive at least one
@@ -13,7 +13,13 @@ async fn market_manager_emits_orderbook_snapshot_for_eth() {
 
     let gamma = GammaClient::new_default().expect("failed to create GammaClient");
 
-    let mut manager = MarketManager::new("ETH".to_string(), gamma, 30, true);
+    let mut manager = MarketManager::new(
+        "ETH".to_string(),
+        gamma,
+        MarketDuration::FifteenMin,
+        30,
+        true,
+    );
 
     manager.start().await.expect("failed to start MarketManager");
 

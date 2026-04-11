@@ -13,6 +13,33 @@ use tokio::task::JoinHandle;
 
 use super::{GammaClient, GammaMarket, MarketWebSocket, OrderbookSnapshot};
 
+/// Polymarket intraday market cadence (Gamma slug family).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MarketDuration {
+    FiveMin,
+    FifteenMin,
+}
+
+impl MarketDuration {
+    fn log_label(self) -> &'static str {
+        match self {
+            Self::FiveMin => "5-minute",
+            Self::FifteenMin => "15-minute",
+        }
+    }
+
+    async fn fetch_current_gamma_market(
+        self,
+        gamma: &GammaClient,
+        coin: &str,
+    ) -> Result<Option<GammaMarket>> {
+        match self {
+            Self::FiveMin => gamma.get_current_5m_market(coin).await,
+            Self::FifteenMin => gamma.get_current_15m_market(coin).await,
+        }
+    }
+}
+
 /// Unified market metadata used by the lag‑arb strategy.
 ///
 /// Mirrors the Python `MarketInfo` dataclass in `lib/market_manager.py`.
@@ -184,13 +211,14 @@ fn should_switch_market(old_market: Option<&MarketInfo>, new_market: &MarketInfo
 /// High‑level manager for market discovery and WebSocket lifecycle.
 ///
 /// Responsibilities:
-/// - Poll Gamma every `market_check_interval` for the active 15‑minute market
+/// - Poll Gamma every `market_check_interval` for the active market matching `market_duration`
 /// - Maintain `current_market` (shared via `Arc`)
 /// - Own a `MarketWebSocket` that streams order books for the current market
 /// - On market change, fully reconnect WS and broadcast `(old_slug, new_slug)`
 pub struct MarketManager {
     coin: String,
     gamma: GammaClient,
+    market_duration: MarketDuration,
     market_check_interval: Duration,
     auto_switch_market: bool,
 
@@ -209,10 +237,11 @@ impl MarketManager {
     /// Create a new `MarketManager`.
     ///
     /// `market_check_interval_secs` controls how often Gamma is polled for the
-    /// current 15‑minute market (default in Python is 30s).
+    /// current market (default in Python is 30s).
     pub fn new(
         coin: String,
         gamma: GammaClient,
+        market_duration: MarketDuration,
         market_check_interval_secs: u64,
         auto_switch_market: bool,
     ) -> Self {
@@ -222,6 +251,7 @@ impl MarketManager {
         Self {
             coin: coin.to_uppercase(),
             gamma,
+            market_duration,
             market_check_interval: Duration::from_secs(market_check_interval_secs),
             auto_switch_market,
             running: Arc::new(AtomicBool::new(false)),
@@ -230,6 +260,22 @@ impl MarketManager {
             market_change_tx,
             poller_handle: None,
         }
+    }
+
+    /// Same as [`Self::new`] with [`MarketDuration::FiveMin`].
+    pub fn new_5m(
+        coin: String,
+        gamma: GammaClient,
+        market_check_interval_secs: u64,
+        auto_switch_market: bool,
+    ) -> Self {
+        Self::new(
+            coin,
+            gamma,
+            MarketDuration::FiveMin,
+            market_check_interval_secs,
+            auto_switch_market,
+        )
     }
 
     /// Subscribe to orderbook snapshots.
@@ -252,9 +298,12 @@ impl MarketManager {
         *guard = Some(market);
     }
 
-    /// Discover the current 15‑minute market via Gamma.
+    /// Discover the current market via Gamma (cadence from `market_duration`).
     async fn discover_market(&self) -> Result<Option<MarketInfo>> {
-        let gamma_market_opt = self.gamma.get_current_15m_market(&self.coin).await?;
+        let gamma_market_opt = self
+            .market_duration
+            .fetch_current_gamma_market(&self.gamma, &self.coin)
+            .await?;
         let gamma_market = match gamma_market_opt {
             Some(m) => m,
             None => return Ok(None),
@@ -284,6 +333,7 @@ impl MarketManager {
         let running = self.running.clone();
         let gamma = self.gamma.clone();
         let coin = self.coin.clone();
+        let market_duration = self.market_duration;
         let interval = self.market_check_interval;
         let current_market = self.current_market.clone();
         let book_tx = self.book_tx.clone();
@@ -295,6 +345,7 @@ impl MarketManager {
                 running,
                 gamma,
                 coin,
+                market_duration,
                 interval,
                 current_market,
                 book_tx,
@@ -321,6 +372,7 @@ struct PollerContext {
     running: Arc<AtomicBool>,
     gamma: GammaClient,
     coin: String,
+    market_duration: MarketDuration,
     interval: Duration,
     current_market: Arc<tokio::sync::RwLock<Option<MarketInfo>>>,
     book_tx: broadcast::Sender<OrderbookSnapshot>,
@@ -330,7 +382,10 @@ struct PollerContext {
 
 impl PollerContext {
     async fn discover_market(&self) -> Result<Option<MarketInfo>> {
-        let gamma_market_opt = self.gamma.get_current_15m_market(&self.coin).await?;
+        let gamma_market_opt = self
+            .market_duration
+            .fetch_current_gamma_market(&self.gamma, &self.coin)
+            .await?;
         let gamma_market = match gamma_market_opt {
             Some(m) => m,
             None => return Ok(None),
@@ -358,15 +413,19 @@ impl PollerContext {
                     *guard = Some(m.clone());
                 }
                 eprintln!(
-                    "MarketManager[{}]: initial active 15‑minute market: slug={}, token_ids={:?}",
-                    self.coin, m.slug, m.token_ids
+                    "MarketManager[{}]: initial active {} market: slug={}, token_ids={:?}",
+                    self.coin,
+                    self.market_duration.log_label(),
+                    m.slug,
+                    m.token_ids
                 );
                 Some(m)
             }
             Ok(None) => {
                 eprintln!(
-                    "MarketManager[{}]: no active 15‑minute market found; will keep polling Gamma",
+                    "MarketManager[{}]: no active {} market found; will keep polling Gamma",
                     self.coin,
+                    self.market_duration.log_label(),
                 );
                 None
             }

@@ -48,4 +48,8 @@ path = "src/bin/share_price_research.rs"
 name = "research_spread"
 path = "src/bin/research_spread.rs"
 
+[[bin]]
+name = "research_resolution"
+path = "src/bin/research_resolution.rs"
+
 [dev-dependencies]

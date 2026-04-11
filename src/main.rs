@@ -17,7 +17,7 @@ use clap::Parser;
 use tokio::signal;
 
 use config::{Config, ConfigError};
-use polymarket::{ClobClient, GammaClient, MarketManager};
+use polymarket::{ClobClient, GammaClient, MarketDuration, MarketManager};
  use polymarket::signer::OrderSigner;
 use binance::BinanceClient;
 use oracle::OracleClient;
@@ -108,7 +108,13 @@ async fn main() -> Result<()> {
     }
 
     // Start MarketManager (Gamma poller + Polymarket WS).
-    let mut manager_raw = MarketManager::new(config.coin.clone(), gamma, 30, true);
+    let mut manager_raw = MarketManager::new(
+        config.coin.clone(),
+        gamma,
+        MarketDuration::FifteenMin,
+        30,
+        true,
+    );
     // Subscribe to books before starting to avoid racing the initial snapshot.
     let mut book_rx = manager_raw.subscribe_books();
     manager_raw.start().await?;

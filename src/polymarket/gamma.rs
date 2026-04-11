@@ -13,7 +13,7 @@ pub type GammaMarket = Value;
 
 /// Client for Polymarket's Gamma API (market discovery).
 ///
-/// Only the endpoints needed for 15‑minute Up/Down markets are implemented.
+/// Only the endpoints needed for 5‑ and 15‑minute Up/Down markets are implemented.
 #[derive(Clone, Debug)]
 pub struct GammaClient {
     client: Client,
@@ -113,6 +113,40 @@ impl GammaClient {
         Ok(None)
     }
 
+    /// Get the currently active 5‑minute Up/Down market for a coin.
+    ///
+    /// Slug format: `{coin}-updown-5m-{unix_ts}` where `unix_ts` is the start of a
+    /// 5‑minute window in UTC.
+    ///
+    /// The search order is:
+    /// 1. Current window
+    /// 2. Next window (in case current just rolled)
+    /// 3. Previous window (if still accepting orders)
+    pub async fn get_current_5m_market(&self, coin: &str) -> Result<Option<GammaMarket>> {
+        let prefix = coin_slug_prefix_5m(coin)?;
+        let current_ts = current_5m_window_start_ts();
+
+        if let Some(market) = self.try_window(&prefix, current_ts).await? {
+            return Ok(Some(market));
+        }
+
+        if let Some(market) = self
+            .try_window(&prefix, current_ts + 300)
+            .await?
+        {
+            return Ok(Some(market));
+        }
+
+        if let Some(market) = self
+            .try_window(&prefix, current_ts - 300)
+            .await?
+        {
+            return Ok(Some(market));
+        }
+
+        Ok(None)
+    }
+
     async fn try_window(&self, prefix: &str, ts: i64) -> Result<Option<GammaMarket>> {
         let slug = format!("{prefix}-{ts}");
         if let Some(market) = self.get_market_by_slug(&slug).await? {
@@ -184,9 +218,36 @@ fn coin_slug_prefix(coin: &str) -> Result<String> {
     Ok(slug.to_string())
 }
 
+fn coin_slug_prefix_5m(coin: &str) -> Result<String> {
+    let c = coin.to_uppercase();
+    let slug = match c.as_str() {
+        "BTC" => "btc-updown-5m",
+        "ETH" => "eth-updown-5m",
+        "SOL" => "sol-updown-5m",
+        "XRP" => "xrp-updown-5m",
+        _ => {
+            return Err(anyhow!(
+                "Unsupported coin: {coin}. Use one of BTC, ETH, SOL, XRP"
+            ))
+        }
+    };
+    Ok(slug.to_string())
+}
+
 fn current_window_start_ts() -> i64 {
     let now = Utc::now();
     let minute_block = (now.minute() / 15) * 15;
+    let window = now
+        .with_minute(minute_block)
+        .and_then(|dt| dt.with_second(0))
+        .and_then(|dt| dt.with_nanosecond(0))
+        .unwrap_or_else(|| now);
+    window.timestamp()
+}
+
+fn current_5m_window_start_ts() -> i64 {
+    let now = Utc::now();
+    let minute_block = (now.minute() / 5) * 5;
     let window = now
         .with_minute(minute_block)
         .and_then(|dt| dt.with_second(0))
@@ -216,10 +277,28 @@ mod tests {
     }
 
     #[test]
+    fn slug_prefixes_5m() {
+        assert_eq!(coin_slug_prefix_5m("eth").unwrap(), "eth-updown-5m");
+        assert_eq!(coin_slug_prefix_5m("ETH").unwrap(), "eth-updown-5m");
+        assert_eq!(coin_slug_prefix_5m("btc").unwrap(), "btc-updown-5m");
+        assert_eq!(coin_slug_prefix_5m("sol").unwrap(), "sol-updown-5m");
+        assert_eq!(coin_slug_prefix_5m("xrp").unwrap(), "xrp-updown-5m");
+        assert!(coin_slug_prefix_5m("DOGE").is_err());
+    }
+
+    #[test]
     fn current_window_is_multiple_of_15_minutes() {
         let ts = current_window_start_ts();
         let dt = chrono::DateTime::<Utc>::from_timestamp(ts, 0).unwrap();
         assert_eq!(dt.minute() % 15, 0);
+        assert_eq!(dt.second(), 0);
+    }
+
+    #[test]
+    fn current_5m_window_is_multiple_of_5_minutes() {
+        let ts = current_5m_window_start_ts();
+        let dt = chrono::DateTime::<Utc>::from_timestamp(ts, 0).unwrap();
+        assert_eq!(dt.minute() % 5, 0);
         assert_eq!(dt.second(), 0);
     }
 
