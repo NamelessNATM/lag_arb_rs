@@ -1,10 +1,11 @@
 //! Resolution research: Binance spot, Polymarket CLOB books, RTDS oracle, opening-window strike.
 //!
-//! Writes `resolution_research.csv` for the last 3 minutes of each window; on market switch
-//! patches `resolved_correctly` in place for the previous market's rows.
+//! Writes `resolution_research.csv` for the last 3 minutes of each window. Rows are buffered in
+//! memory until a market switch or shutdown; then `resolved_correctly` is computed once and all
+//! buffered rows are appended in a single forward pass.
 
 use std::fs::OpenOptions;
-use std::io::{Seek, SeekFrom, Write};
+use std::io::Write;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -22,7 +23,6 @@ use lag_arb_rs::polymarket::{
 };
 
 const CSV_PATH: &str = "resolution_research.csv";
-const RESOLVED_PLACEHOLDER: &[u8; 5] = b"     ";
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, ValueEnum)]
 enum CliMarketDuration {
@@ -162,18 +162,34 @@ fn compute_resolved_correctly(
     }
 }
 
-fn resolved_bytes(v: bool) -> &'static [u8; 5] {
-    if v {
-        b"true "
-    } else {
-        b"false"
-    }
+/// One CSV data row for the active market; `resolved_correctly` is filled when the market is flushed.
+#[derive(Debug, Clone)]
+struct CsvRow {
+    timestamp_ms: u128,
+    market_slug: String,
+    time_remaining_ms: i64,
+    strike_price: f64,
+    binance_price: f64,
+    oracle_price: f64,
+    oracle_gap: f64,
+    binance_vs_strike: f64,
+    yes_mid: f64,
+    no_mid: f64,
+    yes_ask: f64,
+    no_ask: f64,
+    yes_bid: f64,
+    no_bid: f64,
+    spread_yes: f64,
+    spread_no: f64,
+    yes_ask_liquidity: f64,
+    no_ask_liquidity: f64,
+    fair_value_yes: f64,
+    dislocation: f64,
 }
 
 struct CsvState {
     file: std::fs::File,
-    /// Absolute file offsets of the 5-byte `resolved_correctly` placeholder for the active market.
-    pending_resolved_offsets: Vec<u64>,
+    pending_rows: Vec<CsvRow>,
 }
 
 impl CsvState {
@@ -190,80 +206,68 @@ impl CsvState {
         }
         Ok(Self {
             file,
-            pending_resolved_offsets: Vec::new(),
+            pending_rows: Vec::new(),
         })
     }
 
-    fn write_row(
+    fn buffer_row(&mut self, row: CsvRow) {
+        self.pending_rows.push(row);
+    }
+
+    fn write_resolved_row(&mut self, row: &CsvRow, resolved_correctly: bool) -> Result<()> {
+        writeln!(
+            self.file,
+            "{},{},{},{:.8},{:.8},{:.8},{:.8},{:.8},{:.8},{:.8},{:.8},{:.8},{:.8},{:.8},{:.8},{:.8},{:.8},{:.8},{:.8},{:.8},{}",
+            row.timestamp_ms,
+            row.market_slug,
+            row.time_remaining_ms,
+            row.strike_price,
+            row.binance_price,
+            row.oracle_price,
+            row.oracle_gap,
+            row.binance_vs_strike,
+            row.yes_mid,
+            row.no_mid,
+            row.yes_ask,
+            row.no_ask,
+            row.yes_bid,
+            row.no_bid,
+            row.spread_yes,
+            row.spread_no,
+            row.yes_ask_liquidity,
+            row.no_ask_liquidity,
+            row.fair_value_yes,
+            row.dislocation,
+            resolved_correctly,
+        )?;
+        Ok(())
+    }
+
+    /// If resolution inputs are valid, writes all pending rows with the same `resolved_correctly`
+    /// and clears the buffer. Otherwise drops pending rows without writing (same policy as the
+    /// prior patch path when inputs were invalid).
+    fn flush_pending_rows(
         &mut self,
-        timestamp_ms: u128,
-        market_slug: &str,
-        time_remaining_ms: i64,
-        strike_price: f64,
-        binance_price: f64,
-        oracle_price: f64,
-        oracle_gap: f64,
-        binance_vs_strike: f64,
-        yes_mid: f64,
-        no_mid: f64,
-        yes_ask: f64,
-        no_ask: f64,
-        yes_bid: f64,
-        no_bid: f64,
-        spread_yes: f64,
-        spread_no: f64,
-        yes_ask_liquidity: f64,
-        no_ask_liquidity: f64,
-        fair_value_yes: f64,
-        dislocation: f64,
-    ) -> Result<()> {
-        let resolved_pos = self.file.stream_position()?;
-        let line = format!(
-            "{},{},{},{:.8},{:.8},{:.8},{:.8},{:.8},{:.8},{:.8},{:.8},{:.8},{:.8},{:.8},{:.8},{:.8},{:.8},{:.8},{:.8},{:.8},",
-            timestamp_ms,
-            market_slug,
-            time_remaining_ms,
-            strike_price,
-            binance_price,
-            oracle_price,
-            oracle_gap,
-            binance_vs_strike,
-            yes_mid,
-            no_mid,
-            yes_ask,
-            no_ask,
-            yes_bid,
-            no_bid,
-            spread_yes,
-            spread_no,
-            yes_ask_liquidity,
-            no_ask_liquidity,
-            fair_value_yes,
-            dislocation,
-        );
-        self.file.write_all(line.as_bytes())?;
-        self.file.write_all(RESOLVED_PLACEHOLDER)?;
-        writeln!(self.file)?;
-        self.file.flush()?;
-        self.pending_resolved_offsets
-            .push(resolved_pos + line.len() as u64);
-        Ok(())
-    }
-
-    fn patch_resolved(&mut self, value: bool) -> Result<()> {
-        let patch = resolved_bytes(value);
-        for &off in &self.pending_resolved_offsets {
-            self.file.seek(SeekFrom::Start(off))?;
-            self.file.write_all(patch)?;
+        final_binance: f64,
+        strike: f64,
+        last_yes_mid: f64,
+        last_no_mid: f64,
+    ) -> Result<Option<(bool, usize)>> {
+        let n = self.pending_rows.len();
+        if n == 0 {
+            return Ok(None);
         }
-        self.file.flush()?;
-        self.pending_resolved_offsets.clear();
-        Ok(())
-    }
-
-    fn flush(&mut self) -> Result<()> {
-        self.file.flush()?;
-        Ok(())
+        if final_binance > 0.0 && strike.is_finite() {
+            let rc = compute_resolved_correctly(final_binance, strike, last_yes_mid, last_no_mid);
+            let rows = std::mem::take(&mut self.pending_rows);
+            for row in &rows {
+                self.write_resolved_row(row, rc)?;
+            }
+            self.file.flush()?;
+            return Ok(Some((rc, n)));
+        }
+        self.pending_rows.clear();
+        Ok(None)
     }
 }
 
@@ -326,7 +330,7 @@ async fn main() -> Result<()> {
     let mut last_no_mid_obs: f64 = 0.0;
     // First oracle price while time_remaining_ms is in 280_000..=300_000; reset on market_change.
     let mut strike_price: Option<f64> = None;
-    // Strike used for resolved_correctly patching for the active market.
+    // Strike used when flushing pending CSV rows for the active market.
     let mut last_row_strike: Option<f64> = None;
 
     summary_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -335,21 +339,18 @@ async fn main() -> Result<()> {
     loop {
         tokio::select! {
             _ = tokio::signal::ctrl_c() => {
-                csv.flush()?;
                 let final_binance = *binance_rx.borrow();
                 let strike = last_row_strike.unwrap_or(f64::NAN);
-                let pending = csv.pending_resolved_offsets.len();
-                if final_binance > 0.0 && strike.is_finite() && pending > 0 {
-                    let rc = compute_resolved_correctly(
-                        final_binance,
-                        strike,
-                        last_yes_mid_obs,
-                        last_no_mid_obs,
-                    );
-                    csv.patch_resolved(rc)?;
-                    eprintln!(
-                        "Ctrl+C: patched resolved_correctly={rc} (rows_patched={pending})"
-                    );
+                match csv.flush_pending_rows(
+                    final_binance,
+                    strike,
+                    last_yes_mid_obs,
+                    last_no_mid_obs,
+                )? {
+                    Some((rc, n)) => {
+                        eprintln!("Ctrl+C: wrote resolved_correctly={rc} (rows={n})");
+                    }
+                    None => {}
                 }
                 println!("Total rows collected: {rows_collected}");
                 return Ok(());
@@ -400,16 +401,21 @@ async fn main() -> Result<()> {
                 };
                 let final_binance = *binance_rx.borrow();
                 let strike = last_row_strike.unwrap_or(f64::NAN);
-                let pending = csv.pending_resolved_offsets.len();
-                if final_binance > 0.0 && strike.is_finite() && pending > 0 {
-                    let rc = compute_resolved_correctly(final_binance, strike, last_yes_mid_obs, last_no_mid_obs);
-                    if let Err(e) = csv.patch_resolved(rc) {
-                        eprintln!("Failed to patch resolved_correctly for {old_slug}: {e}");
-                    } else {
-                        eprintln!("Market change {old_slug}: patched resolved_correctly={rc} (rows_patched={pending})");
+                match csv.flush_pending_rows(
+                    final_binance,
+                    strike,
+                    last_yes_mid_obs,
+                    last_no_mid_obs,
+                ) {
+                    Ok(Some((rc, n))) => {
+                        eprintln!(
+                            "Market change {old_slug}: wrote resolved_correctly={rc} (rows={n})"
+                        );
                     }
-                } else {
-                    csv.pending_resolved_offsets.clear();
+                    Ok(None) => {}
+                    Err(e) => eprintln!(
+                        "Failed to flush CSV for market change {old_slug}: {e}"
+                    ),
                 }
                 books.clear();
                 strike_price = None;
@@ -483,11 +489,11 @@ async fn main() -> Result<()> {
                 last_dislocation = Some(dislocation);
 
                 let ts = now_millis_u128();
-                csv.write_row(
-                    ts,
-                    &market.slug,
-                    tr_ms,
-                    strike,
+                csv.buffer_row(CsvRow {
+                    timestamp_ms: ts,
+                    market_slug: market.slug.clone(),
+                    time_remaining_ms: tr_ms,
+                    strike_price: strike,
                     binance_price,
                     oracle_price,
                     oracle_gap,
@@ -504,21 +510,20 @@ async fn main() -> Result<()> {
                     no_ask_liquidity,
                     fair_value_yes,
                     dislocation,
-                )?;
+                });
                 last_row_strike = Some(strike);
                 rows_collected += 1;
             }
         }
     }
 
-    // Final patch for the last active market (no market_change at shutdown).
+    // Final flush for the last active market (no market_change at shutdown).
     let final_binance = *binance_rx.borrow();
     let strike = last_row_strike.unwrap_or(f64::NAN);
-    let pending = csv.pending_resolved_offsets.len();
-    if final_binance > 0.0 && strike.is_finite() && pending > 0 {
-        let rc = compute_resolved_correctly(final_binance, strike, last_yes_mid_obs, last_no_mid_obs);
-        csv.patch_resolved(rc)?;
-        eprintln!("Shutdown: patched resolved_correctly={rc} (rows_patched={pending})");
+    if let Some((rc, n)) =
+        csv.flush_pending_rows(final_binance, strike, last_yes_mid_obs, last_no_mid_obs)?
+    {
+        eprintln!("Shutdown: wrote resolved_correctly={rc} (rows={n})");
     }
 
     println!("Done. Rows written this session: {rows_collected}");
