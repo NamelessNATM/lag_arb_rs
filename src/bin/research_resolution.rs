@@ -261,13 +261,7 @@ impl CsvState {
             return Ok(None);
         }
         if final_binance > 0.0 && strike.is_finite() {
-            let yes_won = final_binance >= strike;
             let rc = compute_resolved_correctly(final_binance, strike, last_yes_mid, last_no_mid);
-            eprintln!(
-                "flush_pending_rows: final_binance={final_binance:.8} strike={strike:.8} \
-                 yes_won(final_binance>=strike)={yes_won} last_yes_mid={last_yes_mid:.8} \
-                 last_no_mid={last_no_mid:.8} resolved_correctly={rc}"
-            );
             let rows = std::mem::take(&mut self.pending_rows);
             for row in &rows {
                 self.write_resolved_row(row, rc)?;
