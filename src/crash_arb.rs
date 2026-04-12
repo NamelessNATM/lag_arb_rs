@@ -17,9 +17,7 @@ use chrono::Utc;
 use tokio::sync::broadcast;
 
 use crate::binance::BinanceTick;
-use crate::polymarket::{
-    round_to_tick, ClobClient, MarketInfo, MarketManager, OrderbookSnapshot,
-};
+use crate::polymarket::{ClobClient, MarketInfo, MarketManager, OrderbookSnapshot};
 use crate::sizing;
 use crate::tui::{RecentLogBuffer, SharedStatus, PositionView, SideBookView, StatusSnapshot};
 
@@ -104,6 +102,7 @@ pub struct SessionStats {
 pub struct CrashArbStrategy {
     coin: String,
     market_manager: Arc<MarketManager>,
+    #[allow(dead_code)]
     clob: ClobClient,
     status: SharedStatus,
 
@@ -482,47 +481,7 @@ impl CrashArbStrategy {
             return Ok(());
         }
 
-        let token_id = match market.up_token() {
-            Some(t) => t,
-            None => {
-                write_crash_signal_csv(
-                    &ts,
-                    "missing_token",
-                    yes_ask_raw,
-                    yes_liq,
-                    0.0,
-                    tr_ms,
-                    drop,
-                    ref_10s,
-                    entry,
-                );
-                self.push_event("Skipped: missing YES token id.".to_string());
-                return Ok(());
-            }
-        };
-
-        let book_meta = self.clob.get_order_book(token_id).await.map_err(|e| {
-            anyhow::anyhow!("CLOB get_order_book: {}", e)
-        })?;
-        let fill_price = round_to_tick(yes_ask_raw, &book_meta);
-        if fill_price <= 0.0 || fill_price >= 1.0 {
-            write_crash_signal_csv(
-                &ts,
-                "bad_fill_price",
-                yes_ask_raw,
-                yes_liq,
-                0.0,
-                tr_ms,
-                drop,
-                ref_10s,
-                entry,
-            );
-            self.push_event(format!(
-                "Skipped: tick-rounded fill price {:.4} out of range.",
-                fill_price
-            ));
-            return Ok(());
-        }
+        let fill_price = self.last_yes_ask;
 
         let (shares, _fee_shares) = sizing::usdc_to_shares(self.size_usdc, fill_price);
         if shares <= 0.0 {
