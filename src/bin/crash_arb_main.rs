@@ -23,6 +23,10 @@ struct Cli {
     #[arg(long, default_value_t = 5.0)]
     size: f64,
 
+    /// Minimum YES ask-side depth in USDC (`yes_ask * size_at_ask`) required to arm a signal.
+    #[arg(long, default_value_t = 1.0)]
+    min_liquidity_usdc: f64,
+
     /// Paper trading (default). Pass `--no-paper` for live prep (still requires CLOB impl).
     #[arg(
         long = "no-paper",
@@ -45,6 +49,7 @@ async fn main() -> Result<()> {
     println!("=== crash_arb (5m) ===");
     println!("coin:  {}", coin);
     println!("size:  {} USDC", cli.size);
+    println!("min_liquidity_usdc: {}", cli.min_liquidity_usdc);
     println!("paper: {}\n", cli.paper);
 
     if !cli.paper {
@@ -113,6 +118,7 @@ async fn main() -> Result<()> {
         status.clone(),
         cli.paper,
         cli.size,
+        cli.min_liquidity_usdc,
     )?;
 
     let tui_handle = tokio::spawn({

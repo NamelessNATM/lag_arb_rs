@@ -42,7 +42,8 @@ pub struct StatusSnapshot {
     pub coin: String,
     pub paper: bool,
 
-    /// Last time we saw a Polymarket book update.
+    /// Last time the **strategy** saw a relevant Polymarket order book update (used only for the
+    /// coarse `[WS]` / `[REST]` TUI hint). This is **not** the raw WebSocket session state.
     pub last_book_ts: Option<Instant>,
 
     pub state: String, // "Idle" or "Holding"
@@ -131,7 +132,10 @@ fn format_countdown(minutes: i64, seconds: i64) -> String {
     format!("{color}{minutes:02}:{seconds:02}{RESET}")
 }
 
-/// Derive a coarse WS status string based on last‑book time.
+/// Coarse feed freshness for the header (not literal REST vs WebSocket transport).
+///
+/// Green `[WS]` = recent book updates in the snapshot; yellow `[REST]` = stale timestamp;
+/// red `[REST]` = no timestamp (never updated or cleared).
 fn ws_status(last_book_ts: Option<Instant>) -> (&'static str, &'static str) {
     use colors::*;
 
