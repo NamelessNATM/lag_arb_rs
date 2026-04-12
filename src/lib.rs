@@ -5,3 +5,4 @@ pub mod strategy;
 pub mod sizing;
 pub mod config;
 pub mod tui;
+pub mod crash_arb;

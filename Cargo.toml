@@ -52,4 +52,8 @@ path = "src/bin/research_spread.rs"
 name = "research_resolution"
 path = "src/bin/research_resolution.rs"
 
+[[bin]]
+name = "crash_arb"
+path = "src/bin/crash_arb_main.rs"
+
 [dev-dependencies]
