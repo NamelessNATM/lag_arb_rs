@@ -1,4 +1,4 @@
-//! Paper crash-arb runner: 5m Polymarket markets + Binance + RTDS oracle.
+//! Crash-arb runner: 5m Polymarket markets + Binance + RTDS oracle.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -6,16 +6,16 @@ use std::time::Duration;
 use anyhow::Result;
 use clap::Parser;
 
-use lag_arb_rs::binance::BinanceClient;
+use lag_arb_rs::bootstrap;
+use lag_arb_rs::config::{Config, ConfigError};
 use lag_arb_rs::crash_arb::CrashArbStrategy;
-use lag_arb_rs::oracle::OracleClient;
-use lag_arb_rs::polymarket::{ClobClient, GammaClient, MarketDuration, MarketManager};
-use lag_arb_rs::tui::{SharedStatus, StatusSnapshot};
+use lag_arb_rs::polymarket::{ClobClient, MarketDuration};
+use lag_arb_rs::tui::{run_tui, SharedStatus, StatusSnapshot};
 use tokio::sync::RwLock;
 
 #[derive(Parser, Debug)]
 #[command(name = "crash_arb")]
-#[command(about = "Paper crash-arb on 5m BTC (or --coin) Polymarket markets")]
+#[command(about = "Paper crash-arb on 5m Polymarket markets (Binance + RTDS)")]
 struct Cli {
     #[arg(long, default_value = "BTC")]
     coin: String,
@@ -23,7 +23,7 @@ struct Cli {
     #[arg(long, default_value_t = 5.0)]
     size: f64,
 
-    /// Paper trading (default). Pass `--no-paper` to disable (CLOB remains a stub).
+    /// Paper trading (default). Pass `--no-paper` for live prep (still requires CLOB impl).
     #[arg(
         long = "no-paper",
         default_value_t = true,
@@ -47,7 +47,28 @@ async fn main() -> Result<()> {
     println!("size:  {} USDC", cli.size);
     println!("paper: {}\n", cli.paper);
 
-    let gamma = GammaClient::new_default()?;
+    if !cli.paper {
+        match Config::from_env() {
+            Ok(c) => {
+                println!("Live prep: POLY_* loaded (clob_host={}, chain_id={}).", c.clob_host, c.chain_id);
+                println!("  safe_address: {}...\n", &c.safe_address[..10.min(c.safe_address.len())]);
+            }
+            Err(e) => {
+                eprintln!("Config error (required when --no-paper): {}", e);
+                match e {
+                    ConfigError::MissingEnv(name) => {
+                        eprintln!("  Set {} in .env or environment.", name);
+                    }
+                    ConfigError::Invalid { key, message } => {
+                        eprintln!("  {}: {}", key, message);
+                    }
+                }
+                std::process::exit(1);
+            }
+        }
+    }
+
+    let gamma = bootstrap::connect_gamma()?;
     match gamma.get_current_5m_market(&coin).await? {
         Some(_) => println!("Discovered active 5m market for {} via Gamma.", coin),
         None => {
@@ -56,35 +77,25 @@ async fn main() -> Result<()> {
         }
     }
 
-    let mut manager_raw = MarketManager::new(
+    let manager = match bootstrap::start_market_manager(
         coin.clone(),
         gamma,
         MarketDuration::FiveMin,
         15,
-        true,
-    );
-    let mut book_rx = manager_raw.subscribe_books();
-    manager_raw.start().await?;
-    let manager = Arc::new(manager_raw);
-
-    if tokio::time::timeout(Duration::from_secs(5), book_rx.recv())
-        .await
-        .is_err()
+        Duration::from_secs(5),
+    )
+    .await
     {
-        eprintln!("Timed out waiting for initial Polymarket orderbook data.");
-        std::process::exit(1);
-    }
+        Ok(m) => m,
+        Err(e) => {
+            eprintln!("{e}");
+            std::process::exit(1);
+        }
+    };
     println!("Received initial Polymarket orderbook snapshot.");
 
-    let (mut binance_client, binance_rx) = BinanceClient::new(&coin);
-    tokio::spawn(async move {
-        binance_client.run().await;
-    });
-
-    let (oracle_client, oracle_rx) = OracleClient::new(&coin);
-    tokio::spawn(async move {
-        oracle_client.run().await;
-    });
+    let binance_rx = bootstrap::spawn_binance(&coin);
+    let oracle_rx = bootstrap::spawn_oracle(&coin);
 
     let clob = ClobClient::new_stub();
     let status: SharedStatus = Arc::new(RwLock::new(StatusSnapshot {
@@ -94,18 +105,28 @@ async fn main() -> Result<()> {
     }));
 
     let mut strategy = CrashArbStrategy::new(
+        coin.clone(),
         manager.clone(),
         clob,
         binance_rx,
         oracle_rx,
-        status,
+        status.clone(),
         cli.paper,
         cli.size,
     )?;
 
+    let tui_handle = tokio::spawn({
+        let status = status.clone();
+        let manager = manager.clone();
+        async move {
+            run_tui(status, manager).await;
+        }
+    });
+
     println!("Running crash_arb strategy. Press Ctrl+C to stop.\n");
 
     let run_res = strategy.run().await;
+    tui_handle.abort();
     if let Err(e) = run_res {
         eprintln!("Strategy error: {e}");
     }

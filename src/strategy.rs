@@ -12,7 +12,8 @@ use tokio::sync::broadcast;
 use crate::binance::BinanceTick;
 use crate::config::Config;
 use crate::polymarket::{
-    ClobClient, ClobError, MarketInfo, MarketManager, OrderbookSnapshot, OrderBookResponse,
+    round_to_tick, ClobClient, ClobError, MarketInfo, MarketManager, OrderbookSnapshot,
+    OrderBookResponse,
 };
 use crate::sizing;
 use crate::tui::{PositionView, RecentLogBuffer, SharedStatus};
@@ -1447,18 +1448,6 @@ fn current_unix_seconds() -> i64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0)
-}
-
-/// Round a price to the nearest tick size from the order book metadata.
-///
-/// If `tick_size` cannot be parsed as `f64`, returns the original `price`.
-fn round_to_tick(price: f64, book_meta: &OrderBookResponse) -> f64 {
-    let tick_str = book_meta.tick_size_or_default();
-    let tick: f64 = match tick_str.parse::<f64>() {
-        Ok(t) if t > 0.0 => t,
-        _ => return price,
-    };
-    (price / tick).round() * tick
 }
 
 #[cfg(test)]

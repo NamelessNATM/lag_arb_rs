@@ -1,14 +1,6 @@
 //! Lag arbitrage bot: Binance leads Polymarket; buy on Binance move, sell when PM catches up.
 //! Config from .env (POLY_*) and CLI args.
 
-mod config;
-mod polymarket;
-mod oracle;
-mod sizing;
-mod binance;
-mod strategy;
-mod tui;
-
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -16,13 +8,11 @@ use anyhow::Result;
 use clap::Parser;
 use tokio::signal;
 
-use config::{Config, ConfigError};
-use polymarket::{ClobClient, GammaClient, MarketDuration, MarketManager};
- use polymarket::signer::OrderSigner;
-use binance::BinanceClient;
-use oracle::OracleClient;
-use strategy::LagArbStrategy;
- use tui::{run_tui, SharedStatus, StatusSnapshot};
+use lag_arb_rs::bootstrap;
+use lag_arb_rs::config::{Config, ConfigError};
+use lag_arb_rs::polymarket::{ClobClient, MarketDuration};
+use lag_arb_rs::strategy::LagArbStrategy;
+use lag_arb_rs::tui::{run_tui, SharedStatus, StatusSnapshot};
 
 #[derive(Parser, Debug)]
 #[command(name = "lag_arb_rs")]
@@ -92,8 +82,7 @@ async fn main() -> Result<()> {
     println!("  chain_id:      {}", config.chain_id);
     println!("  safe_address:  {}...", &config.safe_address[..10]);
 
-    // Validate that there is an active 15m market before booting the rest of the system.
-    let gamma = GammaClient::new_default()?;
+    let gamma = bootstrap::connect_gamma()?;
     match gamma.get_current_15m_market(&config.coin).await? {
         Some(_) => {
             println!("Discovered active 15m market for {} via Gamma.", config.coin);
@@ -107,55 +96,34 @@ async fn main() -> Result<()> {
         }
     }
 
-    // Start MarketManager (Gamma poller + Polymarket WS).
-    let mut manager_raw = MarketManager::new(
+    let manager = match bootstrap::start_market_manager(
         config.coin.clone(),
         gamma,
         MarketDuration::FifteenMin,
         30,
-        true,
-    );
-    // Subscribe to books before starting to avoid racing the initial snapshot.
-    let mut book_rx = manager_raw.subscribe_books();
-    manager_raw.start().await?;
-    let manager = Arc::new(manager_raw);
-
-    // Wait for first book snapshot so we do not trade on empty data.
-    if tokio::time::timeout(Duration::from_secs(5), book_rx.recv())
-        .await
-        .is_err()
+        Duration::from_secs(5),
+    )
+    .await
     {
-        eprintln!("Timed out waiting for initial Polymarket orderbook data.");
-        std::process::exit(1);
-    }
+        Ok(m) => m,
+        Err(e) => {
+            eprintln!("{e}");
+            std::process::exit(1);
+        }
+    };
     println!("Received initial Polymarket orderbook snapshot.");
 
-    // Pre-flight: signer and CLOB client.
-    let signer = OrderSigner::new(&config.private_key)
-        .map_err(|e| anyhow::anyhow!("failed to create OrderSigner: {}", e))?;
-    let signer_address_hex = format!("{:#x}", signer.address);
     let clob_client = ClobClient::new_stub();
 
-    // Binance WebSocket client (leading signal).
-    let (mut binance_client, binance_rx) = BinanceClient::new(&config.coin);
-    tokio::spawn(async move {
-        binance_client.run().await;
-    });
+    let binance_rx = bootstrap::spawn_binance(&config.coin);
+    let oracle_rx = bootstrap::spawn_oracle(&config.coin);
 
-    // Polymarket Oracle/Asset price feed (RTDS) for exit logic.
-    let (oracle_client, oracle_rx) = OracleClient::new(&config.coin);
-    tokio::spawn(async move {
-        oracle_client.run().await;
-    });
-
-    // Shared status for TUI; strategy updates this, TUI only reads and renders.
     let status: SharedStatus = Arc::new(tokio::sync::RwLock::new(StatusSnapshot {
         coin: config.coin.clone(),
         paper: config.paper,
         ..StatusSnapshot::default()
     }));
 
-    // Strategy: consumes Binance + Oracle + Polymarket feeds and places CLOB orders.
     let mut strategy = LagArbStrategy::new(
         config,
         manager.clone(),
@@ -165,7 +133,6 @@ async fn main() -> Result<()> {
         status.clone(),
     );
 
-    // Spawn TUI renderer (off the hot path).
     let tui_handle = {
         let status_clone = status.clone();
         let manager_clone = manager.clone();
@@ -189,10 +156,8 @@ async fn main() -> Result<()> {
         }
     }
 
-    // Stop TUI task.
     tui_handle.abort();
 
-    // Print simple session summary.
     let stats = &strategy.stats;
     let win_rate = if stats.trades_closed == 0 {
         0.0
