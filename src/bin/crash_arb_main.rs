@@ -15,7 +15,7 @@ use tokio::sync::RwLock;
 
 #[derive(Parser, Debug)]
 #[command(name = "crash_arb")]
-#[command(about = "Paper crash-arb on 5m Polymarket markets (Binance + RTDS)")]
+#[command(about = "Paper liquidity-imbalance arb on 5m Polymarket markets (Binance + RTDS oracle)")]
 struct Cli {
     #[arg(long, default_value = "BTC")]
     coin: String,
@@ -23,7 +23,7 @@ struct Cli {
     #[arg(long, default_value_t = 5.0)]
     size: f64,
 
-    /// Minimum YES ask-side depth in USDC (`yes_ask * size_at_ask`) required to arm a signal.
+    /// Reserved for future depth checks (Strategy 3 arms on YES/NO ask liquidity ratio, not this).
     #[arg(long, default_value_t = 1.0)]
     min_liquidity_usdc: f64,
 

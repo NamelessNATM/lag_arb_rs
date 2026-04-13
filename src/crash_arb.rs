@@ -1,12 +1,10 @@
-//! Paper crash-arb: late-window Polymarket YES (up token) entries when the ask is in (0, 0.14),
-//! Binance spot is below the captured strike, and ask-side liquidity meets the minimum on 5m markets.
+//! Paper crash-arb (Strategy 3): late-window entries on 5m Polymarket markets when YES vs NO
+//! **ask-side share liquidity** is imbalanced (`yes_liq / no_liq` below 0.10 or above 10.0) and the
+//! buy-side best ask is in `[0.05, 0.95]`. Chooses YES (UP token) or NO (DOWN token) accordingly.
 //!
-//! ## Paper vs on-chain resolution
-//! Strike capture and settlement in this module use **RTDS `crypto_prices`**
-//! (Binance-indexed spot via Polymarket’s feed; see [`crate::oracle`]). Real
-//! Polymarket markets resolve from the market’s **official oracle / UMA**
-//! process, which can disagree with Binance spot. Treat PnL here as a
-//! best-effort simulation, not a guarantee of live outcomes.
+//! ## Paper resolution
+//! Fills are logged to CSV with `resolved = pending_manual`. Outcomes must be verified via
+//! Polymarket / Gamma after each market closes (oracle resolution is not approximated from Binance).
 
 use std::fs::OpenOptions;
 use std::io::Write;
@@ -45,16 +43,33 @@ fn time_remaining_ms(market: &MarketInfo) -> i64 {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OutcomeSide {
+    Yes,
+    No,
+}
+
+impl OutcomeSide {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Yes => "yes",
+            Self::No => "no",
+        }
+    }
+}
+
 fn write_crash_signal_csv(
     timestamp: &str,
     market_slug: &str,
     tr_ms: i64,
+    fill_price: f64,
+    fill_liquidity: f64,
+    liq_ratio: f64,
     yes_ask: f64,
     yes_ask_liquidity: f64,
-    usdc_available: f64,
-    strike_price: f64,
-    binance_price: f64,
-    binance_vs_strike: f64,
+    no_ask: f64,
+    no_ask_liquidity: f64,
+    side: &str,
     reason: &str,
 ) {
     let path = SIGNAL_CSV_PATH;
@@ -63,21 +78,23 @@ fn write_crash_signal_csv(
         if write_header {
             let _ = writeln!(
                 file,
-                "timestamp,market_slug,time_remaining_ms,yes_ask,yes_ask_liquidity,usdc_available,strike_price,binance_price,binance_vs_strike,reason"
+                "timestamp,market_slug,time_remaining_ms,fill_price,fill_liquidity,liq_ratio,yes_ask,yes_ask_liquidity,no_ask,no_ask_liquidity,side,reason"
             );
         }
         let _ = writeln!(
             file,
-            "{},{},{},{:.8},{:.8},{:.8},{:.2},{:.2},{:.2},{}",
+            "{},{},{},{:.8},{:.8},{:.8},{:.8},{:.8},{:.8},{:.8},{},{}",
             timestamp,
             market_slug,
             tr_ms,
+            fill_price,
+            fill_liquidity,
+            liq_ratio,
             yes_ask,
             yes_ask_liquidity,
-            usdc_available,
-            strike_price,
-            binance_price,
-            binance_vs_strike,
+            no_ask,
+            no_ask_liquidity,
+            side,
             reason
         );
     }
@@ -88,13 +105,12 @@ struct PendingTrade {
     market_slug: String,
     timestamp_ms: u128,
     time_remaining_ms: i64,
-    binance_price_at_entry: f64,
-    yes_ask: f64,
-    yes_ask_liquidity: f64,
+    fill_price: f64,
+    fill_liquidity: f64,
     shares_bought: f64,
     cost_usdc: f64,
-    /// Strike captured for this market window (oracle in 280s–300s remaining); used at flush.
-    strike: Option<f64>,
+    liq_ratio_at_entry: f64,
+    side: OutcomeSide,
 }
 
 pub struct SessionStats {
@@ -105,7 +121,7 @@ pub struct SessionStats {
     pub total_pnl_usdc: f64,
 }
 
-/// 5m panic-leg paper strategy: one trade per market max; CSV row written on market change or shutdown.
+/// 5m paper strategy: one trade per market max; CSV rows on market change or shutdown.
 pub struct CrashArbStrategy {
     coin: String,
     market_manager: Arc<MarketManager>,
@@ -120,6 +136,8 @@ pub struct CrashArbStrategy {
 
     paper: bool,
     size_usdc: f64,
+    /// Reserved (not used by Strategy 3 signal); kept for CLI compatibility.
+    #[allow(dead_code)]
     min_fill_usdc: f64,
 
     last_binance_price: f64,
@@ -128,18 +146,24 @@ pub struct CrashArbStrategy {
     strike_price: Option<f64>,
     traded_this_market: bool,
     last_signal_eval_true: bool,
-    /// One non-trade diagnostic row per market, only during the trade window
-    /// (`2_000..=10_000` ms remaining): `in_window && !signal && !traded_this_market`.
+    /// One non-trade diagnostic row when `time_remaining_ms > 20_000` (before entry window).
+    outside_window_diagnostic_logged: bool,
+    /// One non-trade diagnostic row during the entry window (`0 < tr_ms <= 20_000`).
     signal_csv_diagnostic_logged: bool,
-    /// One `already_traded` row per market when late-window conditions repeat after a fill.
+    /// One `already_traded` row per market when window conditions repeat after a fill.
     already_traded_csv_logged: bool,
 
     last_yes_ask: f64,
     last_yes_ask_liquidity: f64,
     yes_book_ready: bool,
-    /// Last time we processed any UP-token order book snapshot from `book_rx` (WS path).
-    last_up_book_rx_at: Option<Instant>,
+    last_no_ask: f64,
+    last_no_ask_liquidity: f64,
+    no_book_ready: bool,
+
+    /// Last time we processed an order book snapshot for the current market (UP or DOWN).
+    last_book_rx_at: Option<Instant>,
     up_book: SideBookView,
+    down_book: SideBookView,
 
     pending: Option<PendingTrade>,
     csv_file: Option<std::fs::File>,
@@ -187,13 +211,18 @@ impl CrashArbStrategy {
             strike_price: None,
             traded_this_market: false,
             last_signal_eval_true: false,
+            outside_window_diagnostic_logged: false,
             signal_csv_diagnostic_logged: false,
             already_traded_csv_logged: false,
             last_yes_ask: 1.0,
             last_yes_ask_liquidity: 0.0,
             yes_book_ready: false,
-            last_up_book_rx_at: None,
+            last_no_ask: 1.0,
+            last_no_ask_liquidity: 0.0,
+            no_book_ready: false,
+            last_book_rx_at: None,
             up_book: SideBookView::default(),
+            down_book: SideBookView::default(),
             pending: None,
             csv_file: Some(csv_file),
             log_buffer: RecentLogBuffer::new(25),
@@ -212,7 +241,7 @@ impl CrashArbStrategy {
         if !exists {
             writeln!(
                 file,
-                "timestamp_ms,market_slug,time_remaining_ms,binance_price_at_entry,strike_price,binance_vs_strike,yes_ask,yes_ask_liquidity,shares_bought,cost_usdc,resolved,pnl_usdc"
+                "timestamp_ms,market_slug,time_remaining_ms,fill_price,fill_liquidity,shares_bought,cost_usdc,liq_ratio_at_entry,side,resolved,pnl_usdc"
             )?;
             file.flush()?;
         }
@@ -233,16 +262,79 @@ impl CrashArbStrategy {
         self.log_buffer.push(line);
     }
 
+    fn liq_ratio_and_legs(&self) -> (f64, bool, bool) {
+        let yes_liq = self.last_yes_ask_liquidity;
+        let no_liq = self.last_no_ask_liquidity;
+        let liq_ratio = if no_liq > 0.0 {
+            yes_liq / no_liq
+        } else {
+            f64::MAX
+        };
+        let buy_yes = liq_ratio < 0.10
+            && self.last_yes_ask >= 0.05
+            && self.last_yes_ask <= 0.95;
+        let buy_no = liq_ratio > 10.0
+            && self.last_no_ask >= 0.05
+            && self.last_no_ask <= 0.95;
+        (liq_ratio, buy_yes, buy_no)
+    }
+
+    /// If both YES and NO legs qualify, prefer YES (spec: deterministic tie-break).
+    fn entry_side(&self, buy_yes: bool, buy_no: bool) -> Option<OutcomeSide> {
+        if buy_yes {
+            Some(OutcomeSide::Yes)
+        } else if buy_no {
+            Some(OutcomeSide::No)
+        } else {
+            None
+        }
+    }
+
+    fn diagnostic_reason(&self, liq_ratio: f64, buy_yes: bool, buy_no: bool) -> &'static str {
+        if !self.yes_book_ready || !self.no_book_ready {
+            return "no_book";
+        }
+        if liq_ratio >= 0.10 && liq_ratio <= 10.0 {
+            return "ratio_in_range";
+        }
+        if liq_ratio < 0.10 && !buy_yes {
+            return "price_out_of_range";
+        }
+        if liq_ratio > 10.0 && !buy_no {
+            return "price_out_of_range";
+        }
+        "ratio_in_range"
+    }
+
     async fn sync_status(&mut self) {
         let pending = self.pending.as_ref();
-        let position = pending.map(|p| PositionView {
-            side: "up".to_string(),
-            entry_price: p.yes_ask,
-            current_price: p.yes_ask,
-            size_shares: p.shares_bought,
-            pnl: 0.0,
-            hold_secs: 0,
+        let position = pending.map(|p| {
+            let side_str = match p.side {
+                OutcomeSide::Yes => "up",
+                OutcomeSide::No => "down",
+            };
+            let cur = match p.side {
+                OutcomeSide::Yes => self.last_yes_ask,
+                OutcomeSide::No => self.last_no_ask,
+            };
+            PositionView {
+                side: side_str.to_string(),
+                entry_price: p.fill_price,
+                current_price: cur,
+                size_shares: p.shares_bought,
+                pnl: 0.0,
+                hold_secs: 0,
+            }
         });
+
+        let state = if let Some(p) = pending {
+            match p.side {
+                OutcomeSide::Yes => "PendingYes".to_string(),
+                OutcomeSide::No => "PendingNo".to_string(),
+            }
+        } else {
+            "Idle".to_string()
+        };
 
         let mut snap = StatusSnapshot {
             coin: self.coin.clone(),
@@ -251,20 +343,16 @@ impl CrashArbStrategy {
             binance_last_tick: self.last_binance_tick.clone(),
             oracle_price: (self.last_oracle_price > 0.0).then_some(self.last_oracle_price),
             target_exit_price: None,
-            state: if pending.is_some() {
-                "PendingYES".to_string()
-            } else {
-                "Idle".to_string()
-            },
+            state,
             trades_closed: (self.wins + self.losses) as u32,
             total_pnl_usdc: self.total_pnl_usdc,
             up: self.up_book.clone(),
-            down: SideBookView::default(),
+            down: self.down_book.clone(),
             position,
             recent_events: self.log_buffer.snapshot(),
             ..StatusSnapshot::default()
         };
-        snap.last_book_ts = self.last_up_book_rx_at;
+        snap.last_book_ts = self.last_book_rx_at;
 
         let mut g = self.status.write().await;
         *g = snap;
@@ -275,13 +363,26 @@ impl CrashArbStrategy {
         self.sync_status().await;
         loop {
             // `biased`: when several branches are ready, poll in source order (not random).
-            // Keep high-frequency `book_rx` last so Binance/oracle/market updates are not
-            // starved by orderbook bursts; both `binance_rx` and `book_rx` call `on_pulse`.
+            // Prefer `book_rx` before Binance so we do not drop order book snapshots via
+            // broadcast `Lagged` when ticks arrive faster than we can run the loop (both sides
+            // must stay fresh for the TUI and signal).
             tokio::select! {
                 biased;
                 _ = tokio::signal::ctrl_c() => {
                     self.flush_pending_shutdown()?;
                     return Ok(());
+                }
+                recv = self.book_rx.recv() => {
+                    match recv {
+                        Ok(snapshot) => {
+                            self.on_book(snapshot).await?;
+                        }
+                        Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(broadcast::error::RecvError::Closed) => {
+                            self.flush_pending_shutdown()?;
+                            return Ok(());
+                        }
+                    }
                 }
                 recv = self.binance_rx.recv() => {
                     match recv {
@@ -313,18 +414,6 @@ impl CrashArbStrategy {
                             self.sync_status().await;
                         }
                         Ok(_) => {}
-                        Err(broadcast::error::RecvError::Lagged(_)) => continue,
-                        Err(broadcast::error::RecvError::Closed) => {
-                            self.flush_pending_shutdown()?;
-                            return Ok(());
-                        }
-                    }
-                }
-                recv = self.book_rx.recv() => {
-                    match recv {
-                        Ok(snapshot) => {
-                            self.on_book(snapshot).await?;
-                        }
                         Err(broadcast::error::RecvError::Lagged(_)) => continue,
                         Err(broadcast::error::RecvError::Closed) => {
                             self.flush_pending_shutdown()?;
@@ -397,27 +486,43 @@ impl CrashArbStrategy {
         let Some(market) = self.market_manager.current_market().await else {
             return Ok(());
         };
-        if Some(snapshot.asset_id.as_str()) != market.up_token() {
+        let aid = snapshot.asset_id.as_str();
+        let is_up = Some(aid) == market.up_token();
+        let is_down = Some(aid) == market.down_token();
+
+        if !is_up && !is_down {
             return Ok(());
         }
-        self.last_up_book_rx_at = Some(Instant::now());
-        self.up_book = Self::snapshot_side_book(&snapshot);
-        let best_ask = snapshot.asks.first().map(|a| a.price).unwrap_or(0.0);
-        let liq = snapshot.asks.first().map(|a| a.size).unwrap_or(0.0);
-        if best_ask > 0.0 && best_ask < 1.0 {
-            self.last_yes_ask = best_ask;
-            self.last_yes_ask_liquidity = liq;
-            self.yes_book_ready = true;
+
+        self.last_book_rx_at = Some(Instant::now());
+
+        if is_up {
+            self.up_book = Self::snapshot_side_book(&snapshot);
+            let best_ask = snapshot.asks.first().map(|a| a.price).unwrap_or(0.0);
+            let liq = snapshot.asks.first().map(|a| a.size).unwrap_or(0.0);
+            if best_ask > 0.0 && best_ask < 1.0 {
+                self.last_yes_ask = best_ask;
+                self.last_yes_ask_liquidity = liq;
+                self.yes_book_ready = true;
+            } else {
+                self.yes_book_ready = false;
+            }
         } else {
-            self.yes_book_ready = false;
+            self.down_book = Self::snapshot_side_book(&snapshot);
+            let best_ask = snapshot.asks.first().map(|a| a.price).unwrap_or(0.0);
+            let liq = snapshot.asks.first().map(|a| a.size).unwrap_or(0.0);
+            if best_ask > 0.0 && best_ask < 1.0 {
+                self.last_no_ask = best_ask;
+                self.last_no_ask_liquidity = liq;
+                self.no_book_ready = true;
+            } else {
+                self.no_book_ready = false;
+            }
         }
+
         self.on_pulse().await?;
         self.sync_status().await;
         Ok(())
-    }
-
-    fn ask_liquidity_usdc(&self) -> f64 {
-        self.last_yes_ask * self.last_yes_ask_liquidity
     }
 
     async fn on_pulse(&mut self) -> Result<()> {
@@ -428,26 +533,35 @@ impl CrashArbStrategy {
         let tr_ms = time_remaining_ms(&market);
         let slug = market.slug.as_str();
 
-        let in_window = (2_000..=10_000).contains(&tr_ms);
-        let liq_usdc = self.ask_liquidity_usdc();
-        let price_ok = self.last_yes_ask > 0.0 && self.last_yes_ask < 0.14;
-        let depth_ok = liq_usdc >= self.min_fill_usdc;
-        let crash_ok = match self.strike_price {
-            Some(strike) => self.last_binance_price < strike,
-            None => false,
-        };
-
-        let signal = in_window
-            && self.yes_book_ready
-            && price_ok
-            && depth_ok
-            && crash_ok
-            && !self.traded_this_market;
+        let in_window = tr_ms > 0 && tr_ms <= 20_000;
+        let (liq_ratio, buy_yes, buy_no) = self.liq_ratio_and_legs();
+        let entry_side = self.entry_side(buy_yes, buy_no);
+        let signal =
+            in_window && entry_side.is_some() && !self.traded_this_market;
 
         if signal && !self.last_signal_eval_true {
             self.opportunities_seen += 1;
         }
         self.last_signal_eval_true = signal;
+
+        if !self.traded_this_market && !self.outside_window_diagnostic_logged && tr_ms > 20_000 {
+            self.outside_window_diagnostic_logged = true;
+            let ts = Utc::now().format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string();
+            write_crash_signal_csv(
+                &ts,
+                slug,
+                tr_ms,
+                0.0,
+                0.0,
+                liq_ratio,
+                self.last_yes_ask,
+                self.last_yes_ask_liquidity,
+                self.last_no_ask,
+                self.last_no_ask_liquidity,
+                "",
+                "outside_window",
+            );
+        }
 
         if in_window
             && !signal
@@ -456,75 +570,74 @@ impl CrashArbStrategy {
         {
             self.signal_csv_diagnostic_logged = true;
             let ts = Utc::now().format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string();
-            // In-window but no signal: book and price before strike/crash so we do not
-            // log btc_above_strike when the ask was never in band.
-            let strike_f = self.strike_price.unwrap_or(0.0);
-            let binance_p = self.last_binance_price;
-            let bvs = self.last_binance_price - strike_f;
-            let reason = if !self.yes_book_ready {
+            let reason = if !self.yes_book_ready || !self.no_book_ready {
                 "no_book"
-            } else if !price_ok {
-                "ask_not_cheap"
-            } else if self.strike_price.is_none() {
-                "no_strike"
-            } else if !crash_ok {
-                "btc_above_strike"
             } else {
-                "insufficient_liquidity"
+                self.diagnostic_reason(liq_ratio, buy_yes, buy_no)
             };
             write_crash_signal_csv(
                 &ts,
                 slug,
                 tr_ms,
+                0.0,
+                0.0,
+                liq_ratio,
                 self.last_yes_ask,
                 self.last_yes_ask_liquidity,
-                liq_usdc,
-                strike_f,
-                binance_p,
-                bvs,
+                self.last_no_ask,
+                self.last_no_ask_liquidity,
+                "",
                 reason,
             );
         }
 
         if self.traded_this_market
             && in_window
-            && self.yes_book_ready
-            && price_ok
-            && depth_ok
-            && crash_ok
+            && entry_side.is_some()
             && !self.already_traded_csv_logged
         {
             self.already_traded_csv_logged = true;
             let ts = Utc::now().format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string();
-            let strike_f = self.strike_price.unwrap_or(0.0);
-            let binance_p = self.last_binance_price;
-            let bvs = self.last_binance_price - strike_f;
+            let side_s = entry_side.map(|s| s.as_str()).unwrap_or("");
             write_crash_signal_csv(
                 &ts,
                 slug,
                 tr_ms,
+                0.0,
+                0.0,
+                liq_ratio,
                 self.last_yes_ask,
                 self.last_yes_ask_liquidity,
-                liq_usdc,
-                strike_f,
-                binance_p,
-                bvs,
+                self.last_no_ask,
+                self.last_no_ask_liquidity,
+                side_s,
                 "already_traded",
             );
         }
 
         if signal {
-            self.execute_buy_yes(&market, tr_ms).await?;
+            if let Some(side) = entry_side {
+                self.execute_buy(&market, tr_ms, side).await?;
+            }
         }
         self.sync_status().await;
         Ok(())
     }
 
-    async fn execute_buy_yes(&mut self, market: &MarketInfo, tr_ms: i64) -> Result<()> {
+    async fn execute_buy(
+        &mut self,
+        market: &MarketInfo,
+        tr_ms: i64,
+        side: OutcomeSide,
+    ) -> Result<()> {
         let ts = Utc::now().format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string();
-        let entry = self.last_binance_price;
-        let yes_ask_raw = self.last_yes_ask;
-        let yes_liq = self.last_yes_ask_liquidity;
+        let (fill_price, liq, liq_ratio) = {
+            let (r, _, _) = self.liq_ratio_and_legs();
+            match side {
+                OutcomeSide::Yes => (self.last_yes_ask, self.last_yes_ask_liquidity, r),
+                OutcomeSide::No => (self.last_no_ask, self.last_no_ask_liquidity, r),
+            }
+        };
 
         if !self.paper {
             self.push_event(
@@ -533,71 +646,67 @@ impl CrashArbStrategy {
             return Ok(());
         }
 
-        let fill_price = self.last_yes_ask;
-
         let (shares, _fee_shares) = sizing::usdc_to_shares(self.size_usdc, fill_price);
-        let liq_usdc_exec = yes_ask_raw * yes_liq;
+        let fill_liq_usdc = fill_price * liq;
+
         if shares <= 0.0 {
             if !self.signal_csv_diagnostic_logged {
                 self.signal_csv_diagnostic_logged = true;
-                let strike_f = self.strike_price.unwrap_or(0.0);
-                let binance_p = self.last_binance_price;
-                let bvs = self.last_binance_price - strike_f;
                 write_crash_signal_csv(
                     &ts,
                     &market.slug,
                     tr_ms,
-                    yes_ask_raw,
-                    yes_liq,
-                    liq_usdc_exec,
-                    strike_f,
-                    binance_p,
-                    bvs,
-                    "zero_shares",
+                    0.0,
+                    0.0,
+                    liq_ratio,
+                    self.last_yes_ask,
+                    self.last_yes_ask_liquidity,
+                    self.last_no_ask,
+                    self.last_no_ask_liquidity,
+                    side.as_str(),
+                    "price_out_of_range",
                 );
             }
             return Ok(());
         }
 
-        if yes_liq > 0.0 && yes_liq < shares {
+        if liq > 0.0 && liq < shares {
             if !self.signal_csv_diagnostic_logged {
                 self.signal_csv_diagnostic_logged = true;
-                let strike_f = self.strike_price.unwrap_or(0.0);
-                let binance_p = self.last_binance_price;
-                let bvs = self.last_binance_price - strike_f;
                 write_crash_signal_csv(
                     &ts,
                     &market.slug,
                     tr_ms,
-                    yes_ask_raw,
-                    yes_liq,
-                    liq_usdc_exec,
-                    strike_f,
-                    binance_p,
-                    bvs,
+                    fill_price,
+                    liq,
+                    liq_ratio,
+                    self.last_yes_ask,
+                    self.last_yes_ask_liquidity,
+                    self.last_no_ask,
+                    self.last_no_ask_liquidity,
+                    side.as_str(),
                     "insufficient_liquidity",
                 );
             }
             self.push_event(format!(
                 "Skipped: insufficient ask liquidity — need {:.4} shares, {:.4} available.",
-                shares, yes_liq
+                shares, liq
             ));
             return Ok(());
         }
 
-        let strike_f = self.strike_price.unwrap_or(0.0);
-        let binance_p = self.last_binance_price;
-        let bvs = self.last_binance_price - strike_f;
         write_crash_signal_csv(
             &ts,
             &market.slug,
             tr_ms,
             fill_price,
-            yes_liq,
-            yes_ask_raw * yes_liq,
-            strike_f,
-            binance_p,
-            bvs,
+            liq,
+            liq_ratio,
+            self.last_yes_ask,
+            self.last_yes_ask_liquidity,
+            self.last_no_ask,
+            self.last_no_ask_liquidity,
+            side.as_str(),
             "traded",
         );
 
@@ -606,18 +715,26 @@ impl CrashArbStrategy {
             market_slug: market.slug.clone(),
             timestamp_ms: now_ms_u128(),
             time_remaining_ms: tr_ms,
-            binance_price_at_entry: entry,
-            yes_ask: fill_price,
-            yes_ask_liquidity: yes_liq,
+            fill_price,
+            fill_liquidity: liq,
             shares_bought: shares,
             cost_usdc,
-            strike: self.strike_price,
+            liq_ratio_at_entry: liq_ratio,
+            side,
         });
         self.traded_this_market = true;
         self.trades_taken += 1;
+        let label = match side {
+            OutcomeSide::Yes => "YES",
+            OutcomeSide::No => "NO",
+        };
         self.push_event(format!(
-            "Paper BUY YES @ {:.4} ({:.4} net shares, {:.4} USDC)",
-            fill_price, shares, cost_usdc
+            "Paper BUY {} @ {:.4} ({:.4} net shares, {:.4} USDC) [liq {:.4} USDC at touch]",
+            label,
+            fill_price,
+            shares,
+            cost_usdc,
+            fill_liq_usdc
         ));
         Ok(())
     }
@@ -626,13 +743,18 @@ impl CrashArbStrategy {
         self.strike_price = None;
         self.traded_this_market = false;
         self.last_signal_eval_true = false;
+        self.outside_window_diagnostic_logged = false;
         self.signal_csv_diagnostic_logged = false;
         self.already_traded_csv_logged = false;
         self.last_yes_ask = 1.0;
         self.last_yes_ask_liquidity = 0.0;
         self.yes_book_ready = false;
-        self.last_up_book_rx_at = None;
+        self.last_no_ask = 1.0;
+        self.last_no_ask_liquidity = 0.0;
+        self.no_book_ready = false;
+        self.last_book_rx_at = None;
         self.up_book = SideBookView::default();
+        self.down_book = SideBookView::default();
     }
 
     async fn on_market_change(&mut self, old_slug: &str) -> Result<()> {
@@ -657,13 +779,11 @@ impl CrashArbStrategy {
         Ok(())
     }
 
-    fn flush_pending_for_slug(&mut self, slug: &str, final_binance: f64) -> Result<()> {
+    fn flush_pending_for_slug(&mut self, slug: &str, _final_binance: f64) -> Result<()> {
         eprintln!(
-            "flush_pending_for_slug: enter slug={:?} pending.is_some()={} final_binance={} strike_price={:?}",
+            "flush_pending_for_slug: enter slug={:?} pending.is_some()={}",
             slug,
             self.pending.is_some(),
-            final_binance,
-            self.strike_price
         );
         let pending = match self.pending.take() {
             Some(p) if p.market_slug == slug => p,
@@ -687,57 +807,27 @@ impl CrashArbStrategy {
             return Ok(());
         };
 
-        let strike = pending.strike.unwrap_or(f64::NAN);
-        if final_binance > 0.0 && strike.is_finite() {
-            let yes_won = final_binance >= strike;
-            let pnl = if yes_won {
-                pending.shares_bought * 1.0 - pending.cost_usdc
-            } else {
-                -pending.cost_usdc
-            };
-            if yes_won {
-                self.wins += 1;
-            } else {
-                self.losses += 1;
-            }
-            self.total_pnl_usdc += pnl;
-            let strike_log = pending.strike.unwrap_or(0.0);
-            let bvs_entry = pending.binance_price_at_entry - strike_log;
-            writeln!(
-                file,
-                "{},{},{},{:.8},{:.8},{:.8},{:.8},{:.8},{:.8},{:.8},{},{}",
-                pending.timestamp_ms,
-                pending.market_slug,
-                pending.time_remaining_ms,
-                pending.binance_price_at_entry,
-                strike_log,
-                bvs_entry,
-                pending.yes_ask,
-                pending.yes_ask_liquidity,
-                pending.shares_bought,
-                pending.cost_usdc,
-                yes_won,
-                pnl
-            )?;
-            file.flush()?;
-            self.push_event(format!(
-                "Settled {}: YES {} | PnL {:.6} USDC",
-                pending.market_slug,
-                if yes_won { "won" } else { "lost" },
-                pnl
-            ));
-        } else {
-            eprintln!(
-                "flush_pending_for_slug: return without write: settlement guard failed (need final_binance>0 and finite strike); final_binance={} pending.strike={:?} strike_used={}",
-                final_binance,
-                pending.strike,
-                strike
-            );
-            eprintln!(
-                "crash_arb: dropped pending row for {} (final_binance={}, strike={:?})",
-                pending.market_slug, final_binance, pending.strike
-            );
-        }
+        let pnl_placeholder = 0.0f64;
+        writeln!(
+            file,
+            "{},{},{},{:.8},{:.8},{:.8},{:.8},{:.8},{},{},{}",
+            pending.timestamp_ms,
+            pending.market_slug,
+            pending.time_remaining_ms,
+            pending.fill_price,
+            pending.fill_liquidity,
+            pending.shares_bought,
+            pending.cost_usdc,
+            pending.liq_ratio_at_entry,
+            pending.side.as_str(),
+            "pending_manual",
+            pnl_placeholder
+        )?;
+        file.flush()?;
+        self.push_event(format!(
+            "Closed {} (paper): logged as pending_manual — verify outcome via Polymarket API.",
+            pending.market_slug
+        ));
         Ok(())
     }
 }

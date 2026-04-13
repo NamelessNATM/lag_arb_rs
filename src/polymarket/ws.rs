@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use futures_util::{SinkExt, StreamExt};
 use serde::Deserialize;
@@ -435,7 +435,7 @@ impl MarketWebSocket {
             ParsedEvent::Book(snapshot) => {
                 self.store_and_broadcast(snapshot).await;
             }
-            ParsedEvent::PriceChange { changes, .. } => {
+            ParsedEvent::PriceChange { market, changes } => {
                 let mut guard = self.orderbooks.write().await;
                 for change in changes {
                     if let Some(existing) = guard.get_mut(&change.asset_id) {
@@ -469,6 +469,29 @@ impl MarketWebSocket {
                         }
 
                         let _ = self.book_tx.send(existing.clone());
+                    } else {
+                        // No full `book` snapshot yet for this asset: seed from this delta so
+                        // downstream strategies still receive a usable book (otherwise one side
+                        // could stay empty until a full book arrives).
+                        let ts_u64 = SystemTime::now()
+                            .duration_since(UNIX_EPOCH)
+                            .unwrap_or_else(|_| Duration::from_secs(0))
+                            .as_secs();
+                        let mut snap = OrderbookSnapshot {
+                            asset_id: change.asset_id.clone(),
+                            market: market.clone(),
+                            timestamp: ts_u64,
+                            bids: Vec::new(),
+                            asks: Vec::new(),
+                            hash: None,
+                        };
+                        snap.apply_level_delta(change.price, change.size, &change.side);
+                        if snap.bids.is_empty() && snap.asks.is_empty() {
+                            continue;
+                        }
+                        let aid = change.asset_id.clone();
+                        guard.insert(aid, snap.clone());
+                        let _ = self.book_tx.send(snap);
                     }
                 }
             }
