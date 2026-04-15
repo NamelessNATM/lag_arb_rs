@@ -17,5 +17,7 @@ pub mod market_manager;
 pub use gamma::{GammaClient, GammaMarket};
 pub use clob::{ClobClient, ClobError, OrderBookResponse, OrderResponse};
 pub use pricing::round_to_tick;
-pub use ws::{MarketWebSocket, OrderbookLevel, OrderbookSnapshot};
+pub use ws::{
+    MarketWebSocket, OrderbookLevel, OrderbookSnapshot, ParsedEvent, ParsedPriceChange,
+};
 pub use market_manager::{MarketDuration, MarketInfo, MarketManager};

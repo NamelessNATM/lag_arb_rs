@@ -195,7 +195,8 @@ struct RawPriceChangeMessage {
 }
 
 /// Parsed representation of events, independent of internal state/locks.
-enum ParsedEvent {
+#[derive(Debug, Clone)]
+pub enum ParsedEvent {
     Book(OrderbookSnapshot),
     PriceChange {
         market: String,
@@ -203,13 +204,14 @@ enum ParsedEvent {
     },
 }
 
-struct ParsedPriceChange {
-    asset_id: String,
-    price: f64,
-    size: f64,
-    side: String,
-    best_bid: Option<f64>,
-    best_ask: Option<f64>,
+#[derive(Debug, Clone)]
+pub struct ParsedPriceChange {
+    pub asset_id: String,
+    pub price: f64,
+    pub size: f64,
+    pub side: String,
+    pub best_bid: Option<f64>,
+    pub best_ask: Option<f64>,
 }
 
 /// Pure parser: converts a raw JSON value into a parsed event without
@@ -324,6 +326,7 @@ impl MarketWebSocket {
                     let subscribe_msg = serde_json::json!({
                         "assets_ids": asset_ids,
                         "type": "market",
+                        "custom_feature_enabled": true,
                     });
                     let msg_text = subscribe_msg.to_string();
                     if let Err(e) = write.lock().await.send(Message::Text(msg_text)).await {
@@ -566,7 +569,7 @@ mod tests {
             "event_type": "book",
             "asset_id": "token123",
             "market": "ETH-15m",
-            "timestamp": 1700000000u64,
+            "timestamp": "1700000000",
             "bids": [
                 { "price": "0.40", "size": "10" },
                 { "price": "0.42", "size": "5" }
@@ -594,5 +597,6 @@ mod tests {
         let mid = snapshot.mid_price();
         assert!((mid - ((0.42 + 0.58) / 2.0)).abs() < 1e-9);
     }
+
 }
 

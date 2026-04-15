@@ -113,14 +113,40 @@ impl MarketInfo {
         out
     }
 
-    /// Convenience: `"up"` token ID.
+    /// CLOB token for the UP / YES outcome (`clobTokenIds` aligned with Gamma `outcomes`).
     pub fn up_token(&self) -> Option<&str> {
-        self.token_ids.get("up").map(String::as_str)
+        self.token_ids
+            .get("up")
+            .or_else(|| self.token_ids.get("yes"))
+            .map(String::as_str)
     }
 
-    /// Convenience: `"down"` token ID.
+    /// CLOB token for the DOWN / NO outcome.
     pub fn down_token(&self) -> Option<&str> {
-        self.token_ids.get("down").map(String::as_str)
+        self.token_ids
+            .get("down")
+            .or_else(|| self.token_ids.get("no"))
+            .map(String::as_str)
+    }
+
+    /// Stable subscription list: UP then DOWN (or Yes/No), then any remaining token IDs.
+    pub fn all_clob_token_ids(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        if let Some(t) = self.up_token() {
+            out.push(t.to_string());
+        }
+        if let Some(t) = self.down_token() {
+            let s = t.to_string();
+            if !out.iter().any(|x| x == &s) {
+                out.push(s);
+            }
+        }
+        for v in self.token_ids.values() {
+            if !out.contains(v) {
+                out.push(v.clone());
+            }
+        }
+        out
     }
 
     /// Extract timestamp suffix from slug if present.
@@ -440,12 +466,16 @@ impl PollerContext {
 
         let mut ws_task: Option<JoinHandle<()>> = None;
         if let Some(ref m) = current_market_opt {
-            let tokens: Vec<String> = m.token_ids.values().cloned().collect();
+            let tokens = m.all_clob_token_ids();
             if !tokens.is_empty() {
                 let ws = MarketWebSocket::new(None, self.book_tx.clone());
-                 eprintln!(
-                    "MarketManager[{}]: starting WebSocket for initial market {} with tokens {:?}",
-                    self.coin, m.slug, tokens
+                eprintln!(
+                    "MarketManager[{}]: starting WebSocket for initial market {} with tokens {:?} (up={:?} down={:?})",
+                    self.coin,
+                    m.slug,
+                    tokens,
+                    m.up_token(),
+                    m.down_token()
                 );
                 ws_task = Some(tokio::spawn(async move {
                     ws.run(&tokens).await;
@@ -513,12 +543,16 @@ impl PollerContext {
                 handle.abort();
             }
 
-            let tokens: Vec<String> = new_tokens.iter().cloned().collect();
+            let tokens = new_market.all_clob_token_ids();
             if !tokens.is_empty() {
                 let ws = MarketWebSocket::new(None, self.book_tx.clone());
                 eprintln!(
-                    "MarketManager[{}]: switching to new market {} with tokens {:?}",
-                    self.coin, new_market.slug, tokens
+                    "MarketManager[{}]: switching to new market {} with tokens {:?} (up={:?} down={:?})",
+                    self.coin,
+                    new_market.slug,
+                    tokens,
+                    new_market.up_token(),
+                    new_market.down_token()
                 );
                 ws_task = Some(tokio::spawn(async move {
                     ws.run(&tokens).await;
