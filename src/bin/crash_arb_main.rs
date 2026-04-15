@@ -8,7 +8,7 @@ use clap::Parser;
 
 use lag_arb_rs::bootstrap;
 use lag_arb_rs::config::{Config, ConfigError};
-use lag_arb_rs::crash_arb::CrashArbStrategy;
+use lag_arb_rs::crash_arb::{CrashArbConfig, CrashArbStrategy};
 use lag_arb_rs::polymarket::{ClobClient, MarketDuration};
 use lag_arb_rs::tui::{run_tui, SharedStatus, StatusSnapshot};
 use tokio::sync::RwLock;
@@ -26,6 +26,10 @@ struct Cli {
     /// Reserved for future depth checks (Strategy 3 arms on YES/NO ask liquidity ratio, not this).
     #[arg(long, default_value_t = 1.0)]
     min_liquidity_usdc: f64,
+
+    /// Reject entry if touch ask exceeds this price.
+    #[arg(long, default_value_t = 0.60)]
+    max_fill_price: f64,
 
     /// Paper trading (default). Pass `--no-paper` for live prep (still requires CLOB impl).
     #[arg(
@@ -50,6 +54,7 @@ async fn main() -> Result<()> {
     println!("coin:  {}", coin);
     println!("size:  {} USDC", cli.size);
     println!("min_liquidity_usdc: {}", cli.min_liquidity_usdc);
+    println!("max_fill_price: {}", cli.max_fill_price);
     println!("paper: {}\n", cli.paper);
 
     if !cli.paper {
@@ -109,6 +114,12 @@ async fn main() -> Result<()> {
         ..StatusSnapshot::default()
     }));
 
+    let cfg = CrashArbConfig {
+        position_size_usdc: cli.size,
+        min_fill_usdc: cli.min_liquidity_usdc,
+        max_fill_price: cli.max_fill_price,
+    };
+
     let mut strategy = CrashArbStrategy::new(
         coin.clone(),
         manager.clone(),
@@ -117,8 +128,7 @@ async fn main() -> Result<()> {
         oracle_rx,
         status.clone(),
         cli.paper,
-        cli.size,
-        cli.min_liquidity_usdc,
+        cfg,
     )?;
 
     let tui_handle = tokio::spawn({
