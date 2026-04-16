@@ -151,6 +151,7 @@ async fn main() -> Result<()> {
         MarketDuration::FifteenMin,
         30,
         true,
+        false,
     );
     let book_rx = manager.subscribe_books();
     manager.start().await?;

@@ -147,6 +147,29 @@ impl GammaClient {
         Ok(None)
     }
 
+    /// Prefer the **next** 5-minute window (`current_ts + 300`), then current, then previous.
+    ///
+    /// Used by tooling that wants the upcoming market slug when Gamma already lists it.
+    pub async fn get_upcoming_5m_market(&self, coin: &str) -> Result<Option<GammaMarket>> {
+        let prefix = coin_slug_prefix_5m(coin)?;
+        let current_ts = current_5m_window_start_ts();
+
+        if let Some(market) = self.try_window(&prefix, current_ts + 300).await? {
+            return Ok(Some(market));
+        }
+        if let Some(market) = self.try_window(&prefix, current_ts).await? {
+            return Ok(Some(market));
+        }
+        if let Some(market) = self
+            .try_window(&prefix, current_ts - 300)
+            .await?
+        {
+            return Ok(Some(market));
+        }
+
+        Ok(None)
+    }
+
     async fn try_window(&self, prefix: &str, ts: i64) -> Result<Option<GammaMarket>> {
         let slug = format!("{prefix}-{ts}");
         if let Some(market) = self.get_market_by_slug(&slug).await? {

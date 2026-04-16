@@ -300,6 +300,7 @@ async fn main() -> Result<()> {
         market_duration,
         15,
         true,
+        false,
     );
     let mut book_rx = manager.subscribe_books();
     let mut market_change_rx = manager.subscribe_market_changes();

@@ -196,6 +196,7 @@ const SIGNAL_WINDOW_MS: u128 = 2000;
                 MarketDuration::FifteenMin,
                 30,
                 true,
+                false,
             );
             let book_rx = manager.subscribe_books();
             manager.start().await?;

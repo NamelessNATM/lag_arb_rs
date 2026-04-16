@@ -31,6 +31,7 @@ base64 = "0.22"
 # Research script: CSV output + regression (linreg for OLS; R² from residuals)
 csv = "1.3"
 linreg = "0.2"
+rand = "0.8"
 
 [[bin]]
 name = "research_lag"
@@ -55,5 +56,9 @@ path = "src/bin/research_resolution.rs"
 [[bin]]
 name = "crash_arb"
 path = "src/bin/crash_arb_main.rs"
+
+[[bin]]
+name = "latency_test"
+path = "src/bin/latency_test/main.rs"
 
 [dev-dependencies]

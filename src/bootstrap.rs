@@ -47,6 +47,7 @@ pub async fn start_market_manager(
         duration,
         gamma_poll_secs,
         true,
+        false,
     );
     let mut book_rx = manager_raw.subscribe_books();
     manager_raw.start().await?;

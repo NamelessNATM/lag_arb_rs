@@ -49,6 +49,8 @@ pub struct MarketInfo {
     pub question: String,
     /// ISO 8601 end timestamp as returned by Gamma (e.g. `"2025-01-01T00:15:00.000Z"`).
     pub end_date: String,
+    /// Gamma `conditionId` for CLOB user-channel subscriptions (hex string), if present.
+    pub condition_id: Option<String>,
     /// Outcome label → token ID mapping (e.g. `"up"` / `"down"`).
     pub token_ids: HashMap<String, String>,
     /// Outcome label → price (0–1) if provided by Gamma.
@@ -86,12 +88,17 @@ impl MarketInfo {
             .and_then(Value::as_bool)
             .unwrap_or(false);
 
+        let condition_id = market
+            .get("conditionId")
+            .and_then(|v| v.as_str().map(|s| s.to_string()));
+
         let prices = Self::parse_prices(market);
 
         Ok(Self {
             slug,
             question,
             end_date,
+            condition_id,
             token_ids,
             prices,
             accepting_orders,
@@ -247,6 +254,8 @@ pub struct MarketManager {
     market_duration: MarketDuration,
     market_check_interval: Duration,
     auto_switch_market: bool,
+    /// When true and cadence is [`MarketDuration::FiveMin`], prefer the next 5m window (`GammaClient::get_upcoming_5m_market`).
+    prefer_upcoming_5m: bool,
 
     running: Arc<AtomicBool>,
     current_market: Arc<tokio::sync::RwLock<Option<MarketInfo>>>,
@@ -270,6 +279,7 @@ impl MarketManager {
         market_duration: MarketDuration,
         market_check_interval_secs: u64,
         auto_switch_market: bool,
+        prefer_upcoming_5m: bool,
     ) -> Self {
         let (book_tx, _book_rx) = broadcast::channel(256);
         let (market_change_tx, _mc_rx) = broadcast::channel(16);
@@ -280,6 +290,7 @@ impl MarketManager {
             market_duration,
             market_check_interval: Duration::from_secs(market_check_interval_secs),
             auto_switch_market,
+            prefer_upcoming_5m,
             running: Arc::new(AtomicBool::new(false)),
             current_market: Arc::new(tokio::sync::RwLock::new(None)),
             book_tx,
@@ -294,6 +305,7 @@ impl MarketManager {
         gamma: GammaClient,
         market_check_interval_secs: u64,
         auto_switch_market: bool,
+        prefer_upcoming_5m: bool,
     ) -> Self {
         Self::new(
             coin,
@@ -301,6 +313,7 @@ impl MarketManager {
             MarketDuration::FiveMin,
             market_check_interval_secs,
             auto_switch_market,
+            prefer_upcoming_5m,
         )
     }
 
@@ -317,35 +330,6 @@ impl MarketManager {
     /// Get a clone of the current market, if any.
     pub async fn current_market(&self) -> Option<MarketInfo> {
         self.current_market.read().await.clone()
-    }
-
-    async fn set_current_market(&self, market: MarketInfo) {
-        let mut guard = self.current_market.write().await;
-        *guard = Some(market);
-    }
-
-    /// Discover the current market via Gamma (cadence from `market_duration`).
-    async fn discover_market(&self) -> Result<Option<MarketInfo>> {
-        let gamma_market_opt = self
-            .market_duration
-            .fetch_current_gamma_market(&self.gamma, &self.coin)
-            .await?;
-        let gamma_market = match gamma_market_opt {
-            Some(m) => m,
-            None => return Ok(None),
-        };
-
-        let token_ids = GammaClient::parse_token_ids(&gamma_market)?;
-        if token_ids.is_empty() {
-            return Err(anyhow!("Gamma market missing token IDs"));
-        }
-
-        let mi = MarketInfo::from_gamma(&gamma_market, token_ids)?;
-        if !mi.accepting_orders {
-            return Ok(None);
-        }
-
-        Ok(Some(mi))
     }
 
     /// Start the manager: discover the initial market, start the WebSocket, and
@@ -365,6 +349,7 @@ impl MarketManager {
         let book_tx = self.book_tx.clone();
         let market_change_tx = self.market_change_tx.clone();
         let auto_switch = self.auto_switch_market;
+        let prefer_upcoming_5m = self.prefer_upcoming_5m;
 
         let handle = tokio::spawn(async move {
             let manager = PollerContext {
@@ -377,6 +362,7 @@ impl MarketManager {
                 book_tx,
                 market_change_tx,
                 auto_switch,
+                prefer_upcoming_5m,
             };
             manager.run().await;
         });
@@ -404,30 +390,47 @@ struct PollerContext {
     book_tx: broadcast::Sender<OrderbookSnapshot>,
     market_change_tx: broadcast::Sender<(String, String)>,
     auto_switch: bool,
+    prefer_upcoming_5m: bool,
+}
+
+async fn discover_gamma_as_market_info(
+    gamma: &GammaClient,
+    coin: &str,
+    market_duration: MarketDuration,
+    prefer_upcoming_5m: bool,
+) -> Result<Option<MarketInfo>> {
+    let gamma_market_opt = match (market_duration, prefer_upcoming_5m) {
+        (MarketDuration::FiveMin, true) => gamma.get_upcoming_5m_market(coin).await?,
+        _ => market_duration.fetch_current_gamma_market(gamma, coin).await?,
+    };
+
+    let gamma_market = match gamma_market_opt {
+        Some(m) => m,
+        None => return Ok(None),
+    };
+
+    let token_ids = GammaClient::parse_token_ids(&gamma_market)?;
+    if token_ids.is_empty() {
+        return Err(anyhow!("Gamma market missing token IDs"));
+    }
+
+    let mi = MarketInfo::from_gamma(&gamma_market, token_ids)?;
+    if !mi.accepting_orders {
+        return Ok(None);
+    }
+
+    Ok(Some(mi))
 }
 
 impl PollerContext {
     async fn discover_market(&self) -> Result<Option<MarketInfo>> {
-        let gamma_market_opt = self
-            .market_duration
-            .fetch_current_gamma_market(&self.gamma, &self.coin)
-            .await?;
-        let gamma_market = match gamma_market_opt {
-            Some(m) => m,
-            None => return Ok(None),
-        };
-
-        let token_ids = GammaClient::parse_token_ids(&gamma_market)?;
-        if token_ids.is_empty() {
-            return Err(anyhow!("Gamma market missing token IDs"));
-        }
-
-        let mi = MarketInfo::from_gamma(&gamma_market, token_ids)?;
-        if !mi.accepting_orders {
-            return Ok(None);
-        }
-
-        Ok(Some(mi))
+        discover_gamma_as_market_info(
+            &self.gamma,
+            &self.coin,
+            self.market_duration,
+            self.prefer_upcoming_5m,
+        )
+        .await
     }
 
     async fn run(&self) {
@@ -598,6 +601,7 @@ mod tests {
             slug: "eth-updown-15m-1700000000".to_string(),
             question: "Test market".to_string(),
             end_date: end_str,
+            condition_id: None,
             token_ids: HashMap::new(),
             prices: HashMap::new(),
             accepting_orders: true,
@@ -631,6 +635,7 @@ mod tests {
             slug: "eth-updown-15m-1766671200".to_string(),
             question: String::new(),
             end_date: String::new(),
+            condition_id: None,
             token_ids: HashMap::new(),
             prices: HashMap::new(),
             accepting_orders: true,
@@ -654,6 +659,7 @@ mod tests {
             slug: "eth-updown-15m-1766671200".to_string(),
             question: String::new(),
             end_date: String::new(),
+            condition_id: None,
             token_ids: old_tokens,
             prices: HashMap::new(),
             accepting_orders: true,
@@ -663,6 +669,7 @@ mod tests {
             slug: "eth-updown-15m-1766672100".to_string(), // later timestamp
             question: String::new(),
             end_date: String::new(),
+            condition_id: None,
             token_ids: new_tokens,
             prices: HashMap::new(),
             accepting_orders: true,

@@ -19,6 +19,7 @@ async fn market_manager_emits_orderbook_snapshot_for_eth() {
         MarketDuration::FifteenMin,
         30,
         true,
+        false,
     );
 
     manager.start().await.expect("failed to start MarketManager");
