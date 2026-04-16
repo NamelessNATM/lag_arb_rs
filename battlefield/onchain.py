@@ -27,8 +27,8 @@ USDC_DECIMALS = 6
 FALLBACK_RPC = "https://polygon.drpc.org"
 
 # Precomputed keccak256 hashes of event signatures
-ORDER_FILLED_TOPIC = "0xd0a08e8c493f9c94f29311604c9de1d4e1f2d7966c8f1108b0b8ef647898f5ad"
-ORDERS_MATCHED_TOPIC = "0x091a7a4b85135b58ac8d7df23b4306c14e76faaaba561f18e3a6446a4dba3557"
+ORDER_FILLED_TOPIC = "0xd0a08e8c493f9c94f29311604c9de1b4e8c8d4c06bd0c789af57f2d65bfec0f6"
+ORDERS_MATCHED_TOPIC = "0x63bf4d16b7fa898ef4c4b2b6d90fd201e9c56313b65638af6088d149d2ce956c"
 
 try:
     from web3 import Web3
@@ -357,6 +357,12 @@ def fetch_btc_5m_markets(hours: int = 6, max_markets: int = 30,
 
 # ─── Filtering ───────────────────────────────────────────────────────────────
 
+def _non_zero_asset_id(e: dict) -> int:
+    """Return whichever asset ID is non-zero (the token, not USDC)."""
+    mid = e.get("maker_asset_id", 0)
+    return mid if mid != 0 else e.get("taker_asset_id", 0)
+
+
 def _filter_by_token_ids(events: list, token_ids: set) -> list:
     int_ids = set()
     for tid in token_ids:
@@ -364,10 +370,7 @@ def _filter_by_token_ids(events: list, token_ids: set) -> list:
             int_ids.add(int(tid))
         except ValueError:
             pass
-    return [
-        e for e in events
-        if e.get("maker_asset_id") in int_ids or e.get("taker_asset_id") in int_ids
-    ]
+    return [e for e in events if _non_zero_asset_id(e) in int_ids]
 
 
 # ─── Profiling ───────────────────────────────────────────────────────────────
@@ -449,9 +452,9 @@ def _build_profiles(filled: list, matched: list, all_token_ids: set) -> dict:
         p.fees_paid += ev["fee"] / 10**USDC_DECIMALS
         p.block_numbers.append(ev["block"])
 
-        for tid in [ev["maker_asset_id"], ev["taker_asset_id"]]:
-            if tid in int_token_ids:
-                p.markets_seen.add(tid)
+        tid = _non_zero_asset_id(ev)
+        if tid in int_token_ids:
+            p.markets_seen.add(tid)
 
     # Process OrdersMatched — taker side
     for ev in matched:
@@ -466,9 +469,9 @@ def _build_profiles(filled: list, matched: list, all_token_ids: set) -> dict:
         p.trade_sizes.append(usdc_amount)
         p.block_numbers.append(ev["block"])
 
-        for tid in [ev["maker_asset_id"], ev["taker_asset_id"]]:
-            if tid in int_token_ids:
-                p.markets_seen.add(tid)
+        tid = _non_zero_asset_id(ev)
+        if tid in int_token_ids:
+            p.markets_seen.add(tid)
 
     for op in operators:
         participants.pop(op, None)
@@ -614,13 +617,11 @@ def run_onchain_analysis(
 
     def _filter_filled(parsed_list):
         return [e for e in parsed_list
-                if e.get("maker_asset_id") in int_token_ids
-                or e.get("taker_asset_id") in int_token_ids]
+                if _non_zero_asset_id(e) in int_token_ids]
 
     def _filter_matched(parsed_list):
         return [e for e in parsed_list
-                if e.get("maker_asset_id") in int_token_ids
-                or e.get("taker_asset_id") in int_token_ids]
+                if _non_zero_asset_id(e) in int_token_ids]
 
     def rpc_progress(scanned, total, found):
         progress("rpc_scan", f"Scanned {scanned:,}/{total:,} blocks, {found} matching events")

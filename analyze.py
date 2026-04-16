@@ -51,7 +51,22 @@ def subsection(title):
 
 def load_signals():
     """Load signals CSV with column shift bug handling."""
-    signals = pl.read_csv(SIGNALS_FILE, infer_schema_length=0).with_columns([
+    # Signals logging occasionally emits corrupted/concatenated lines (ragged rows).
+    # We prefer dropping those lines over failing the entire analysis run.
+    try:
+        signals = pl.read_csv(
+            SIGNALS_FILE,
+            infer_schema_length=0,
+        )
+    except Exception:
+        signals = pl.read_csv(
+            SIGNALS_FILE,
+            infer_schema_length=0,
+            truncate_ragged_lines=True,
+            ignore_errors=True,
+        )
+
+    signals = signals.with_columns([
         pl.col("fill_price").cast(pl.Float64, strict=False),
         pl.col("fill_liquidity").cast(pl.Float64, strict=False),
         pl.col("liq_ratio").cast(pl.Float64, strict=False),
@@ -90,7 +105,15 @@ def load_signals():
 def load_context():
     """Load context CSV with all documented bug fixes.
     Handles both Session 4 (25 cols) and Session 5 (35 cols) formats."""
-    context = pl.read_csv(CONTEXT_FILE, infer_schema_length=0)
+    try:
+        context = pl.read_csv(CONTEXT_FILE, infer_schema_length=0)
+    except Exception:
+        context = pl.read_csv(
+            CONTEXT_FILE,
+            infer_schema_length=0,
+            truncate_ragged_lines=True,
+            ignore_errors=True,
+        )
 
     # Core columns (always present)
     cast_cols = [
@@ -575,8 +598,9 @@ def run():
     ]).sort("n", descending=True)
     for row in reasons.iter_rows(named=True):
         up_pct = row["up_pct"] if row["up_pct"] is not None else 0
+        reason = row["reason"] or "(null)"
         src = row["source"] or "?"
-        print(f"    {row['reason']:<28} n={row['n']:<5} Up%={up_pct:>5.1%}  [{src}]")
+        print(f"    {reason:<28} n={row['n']:<5} Up%={up_pct:>5.1%}  [{src}]")
 
     # ══════════════════════════════════════════════════════════════════
     section("VALIDATION — Resolution Accuracy by Source")
@@ -1158,10 +1182,11 @@ def run():
                 .sort("n", descending=True)
                 .iter_rows(named=True)):
         up_pct = row["up_pct"] if row["up_pct"] is not None else 0
+        reason = row["reason"] or "(null)"
         avg_d = row["avg_dist"]
         std_d = row["std_dist"]
         dist_str = f"btc_dist={avg_d:>+7.1f}±{std_d:.0f}" if avg_d is not None and std_d is not None else "btc_dist=N/A"
-        print(f"  {row['reason']:<28} n={row['n']:<5} Up%={up_pct:>5.1%}  {dist_str}  [{row['source']}]")
+        print(f"  {reason:<28} n={row['n']:<5} Up%={up_pct:>5.1%}  {dist_str}  [{row['source']}]")
 
     # ══════════════════════════════════════════════════════════════════
     section("SIGNALS-ONLY MARKETS — What Are We Missing?")
@@ -1181,7 +1206,8 @@ def run():
                     .sort("n", descending=True)
                     .iter_rows(named=True)):
             up_pct = row["up_pct"] if row["up_pct"] is not None else 0
-            print(f"    {row['reason']:<28} n={row['n']:<5} Up%={up_pct:>5.1%}  resolved via: {row['res_source']}")
+            reason = row["reason"] or "(null)"
+            print(f"    {reason:<28} n={row['n']:<5} Up%={up_pct:>5.1%}  resolved via: {row['res_source']}")
 
         print(f"\n  These markets lack btc_distance, momentum, oracle data.")
         print(f"  Only yes_ask/no_ask/liq_ratio available for prediction.")
