@@ -34,6 +34,12 @@ pub struct SideBookView {
     pub asks: Vec<(f64, f64)>,
     pub mid: f64,
     pub spread: f64,
+    /// Sum of sizes across all bid levels in the last snapshot.
+    pub total_bid_depth: f64,
+    /// Sum of sizes across all ask levels in the last snapshot.
+    pub total_ask_depth: f64,
+    pub bid_levels: usize,
+    pub ask_levels: usize,
 }
 
 /// Snapshot of strategy + market state to render.

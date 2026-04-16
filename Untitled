@@ -1,0 +1,199 @@
+"""
+data_audit.py — Quick field inventory from Binance, CLOB, and RTDS
+
+Connects to each source, grabs 5-10 messages, prints every field
+with its data type and a sample value. Exits in under 30 seconds.
+
+Usage: python3 data_audit.py
+"""
+
+import asyncio
+import json
+import sys
+
+try:
+    import websockets
+except ImportError:
+    print("ERROR: pip install websockets --break-system-packages")
+    sys.exit(1)
+
+BINANCE_URL = "wss://stream.binance.com:9443/ws/btcusdt@trade"
+CLOB_URL = "wss://ws-subscriptions-clob.polymarket.com/ws/market"
+RTDS_URL = "wss://ws-live-data.polymarket.com"
+
+
+def describe_fields(obj, prefix=""):
+    """Recursively list all fields with type and sample value."""
+    results = []
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            path = f"{prefix}.{k}" if prefix else k
+            if isinstance(v, dict):
+                results.append((path, "object", "{...}"))
+                results.extend(describe_fields(v, path))
+            elif isinstance(v, list):
+                results.append((path, f"array[{len(v)}]", ""))
+                if v and isinstance(v[0], dict):
+                    results.extend(describe_fields(v[0], f"{path}[0]"))
+                elif v:
+                    results.append((f"{path}[0]", type(v[0]).__name__, str(v[0])[:60]))
+            else:
+                sample = str(v)[:60]
+                results.append((path, type(v).__name__, sample))
+    return results
+
+
+def section(title):
+    print(f"\n{'═'*70}")
+    print(f"  {title}")
+    print(f"{'═'*70}")
+
+
+async def grab_messages(url, n=5, subscribe_msg=None, timeout=10):
+    """Connect, optionally subscribe, grab n messages, disconnect."""
+    messages = []
+    try:
+        async with websockets.connect(url, close_timeout=5) as ws:
+            if subscribe_msg:
+                await ws.send(json.dumps(subscribe_msg))
+            for _ in range(n):
+                try:
+                    msg = await asyncio.wait_for(ws.recv(), timeout=timeout)
+                    data = json.loads(msg)
+                    messages.append(data)
+                except asyncio.TimeoutError:
+                    break
+    except Exception as e:
+        print(f"  Connection error: {e}")
+    return messages
+
+
+async def main():
+    # ── Binance ───────────────────────────────────────────────────────
+    section("BINANCE — btcusdt@trade")
+    print("  Grabbing 5 trade messages...")
+
+    msgs = await grab_messages(BINANCE_URL, n=5)
+    if msgs:
+        print(f"  Got {len(msgs)} messages\n")
+
+        # Show all fields from first message
+        fields = describe_fields(msgs[0])
+        print(f"  {'Field':<30} {'Type':<15} {'Sample Value':<40} {'In CSV?'}")
+        print(f"  {'-'*90}")
+
+        captured = {"p"}  # only price is captured
+        for path, dtype, sample in fields:
+            in_csv = "✓ YES" if path in captured else "✗ NO"
+            print(f"  {path:<30} {dtype:<15} {sample:<40} {in_csv}")
+
+        print(f"\n  Full sample message:")
+        print(f"  {json.dumps(msgs[0], indent=2)}")
+    else:
+        print("  No messages received")
+
+    # ── CLOB ──────────────────────────────────────────────────────────
+    section("POLYMARKET CLOB — ws-subscriptions-clob")
+    print("  Grabbing messages (no subscription = system/heartbeat only)...")
+
+    msgs = await grab_messages(CLOB_URL, n=10, timeout=8)
+    if msgs:
+        print(f"  Got {len(msgs)} messages\n")
+
+        # Categorize by event type
+        by_type = {}
+        for m in msgs:
+            et = m.get("event_type", "unknown")
+            if "bids" in m and "asks" in m and et != "price_change":
+                et = "book"
+            if et not in by_type:
+                by_type[et] = m
+
+        for et, sample in by_type.items():
+            print(f"\n  Event type: {et}")
+            print(f"  {'Field':<40} {'Type':<15} {'Sample Value'}")
+            print(f"  {'-'*80}")
+            fields = describe_fields(sample)
+            for path, dtype, sval in fields:
+                print(f"  {path:<40} {dtype:<15} {sval}")
+
+            if et == "book":
+                bids = sample.get("bids", [])
+                asks = sample.get("asks", [])
+                print(f"\n  Book depth: {len(bids)} bids, {len(asks)} asks")
+    else:
+        print("  No messages received (CLOB may need a market subscription)")
+        print("  The bot subscribes to specific token IDs — without that,")
+        print("  the CLOB WS sends nothing. Check the Rust ws.rs for the")
+        print("  subscribe payload format.")
+
+    # ── RTDS Oracle ───────────────────────────────────────────────────
+    section("POLYMARKET RTDS — ws-live-data")
+    print("  Subscribing to crypto_prices...")
+
+    subscribe = {
+        "action": "subscribe",
+        "subscriptions": [{
+            "topic": "crypto_prices",
+            "type": "update"
+        }]
+    }
+
+    msgs = await grab_messages(RTDS_URL, n=10, subscribe_msg=subscribe)
+    if msgs:
+        print(f"  Got {len(msgs)} messages\n")
+
+        # Separate BTC messages from others
+        btc_msgs = [m for m in msgs
+                    if m.get("payload", {}).get("symbol", "").lower() == "btcusdt"]
+        other_msgs = [m for m in msgs if m not in btc_msgs]
+
+        if btc_msgs:
+            print(f"  BTC price update fields:")
+            fields = describe_fields(btc_msgs[0])
+            print(f"  {'Field':<40} {'Type':<15} {'Sample Value'}")
+            print(f"  {'-'*80}")
+
+            captured_rtds = {"payload.value", "payload.symbol"}
+            for path, dtype, sval in fields:
+                in_csv = "✓" if path in captured_rtds else "✗"
+                print(f"  {path:<40} {dtype:<15} {sval:<30} {in_csv}")
+
+            print(f"\n  Full BTC sample:")
+            print(f"  {json.dumps(btc_msgs[0], indent=2)}")
+
+        if other_msgs:
+            # Show unique topics/types
+            topics = set()
+            for m in other_msgs:
+                topics.add(f"{m.get('topic', '?')}/{m.get('type', '?')}")
+            print(f"\n  Other message types seen: {topics}")
+            print(f"  Sample non-BTC message:")
+            print(f"  {json.dumps(other_msgs[0], indent=2)[:300]}")
+    else:
+        print("  No messages received")
+
+    # ── Summary ───────────────────────────────────────────────────────
+    section("SUMMARY — Fields Available vs Captured")
+    print("""
+  BINANCE (btcusdt@trade):
+    Captured:  p (price)
+    Available: q (quantity), T (exchange timestamp), m (buyer is maker),
+               t (trade ID), a/b (order IDs), e (event type), s (symbol)
+    
+  CLOB (orderbook):
+    Captured:  best_ask, best_bid, size at touch (level 1 only)
+    Available: full bid/ask ladder (all levels), book hash, 
+               price_change deltas with side/size per update
+    
+  RTDS (oracle):
+    Captured:  value (oracle price), symbol
+    Available: topic, type, timestamp fields (if present)
+    
+  Run this script and paste the output to see exact field names
+  and types from your network location.
+""")
+
+
+if __name__ == "__main__":
+    asyncio.run(main())

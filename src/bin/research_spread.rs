@@ -251,7 +251,7 @@ async fn forward_binance_ticks(
             Err(broadcast::error::RecvError::Lagged(_)) => continue,
         };
         let price = match tick {
-            BinanceTick::Up(p) | BinanceTick::Down(p) => p,
+            BinanceTick::Up(p, _, _) | BinanceTick::Down(p, _, _) => p,
         };
         let ts = now_millis();
         if tx

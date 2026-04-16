@@ -385,8 +385,8 @@ impl LagArbStrategy {
         let tick_start = std::time::Instant::now();
 
         let (raw_side, price) = match tick {
-            BinanceTick::Up(p) => (Side::Up, p),
-            BinanceTick::Down(p) => (Side::Down, p),
+            BinanceTick::Up(p, _, _) => (Side::Up, p),
+            BinanceTick::Down(p, _, _) => (Side::Down, p),
         };
 
         // 1. Maintain the rolling 2-second price history FIRST so we never lose the current tick
@@ -1420,8 +1420,8 @@ impl LagArbStrategy {
             match self.binance_rx.try_recv() {
                 Ok(tick) => {
                     let price = match tick {
-                        BinanceTick::Up(p) => p,
-                        BinanceTick::Down(p) => p,
+                        BinanceTick::Up(p, _, _) => p,
+                        BinanceTick::Down(p, _, _) => p,
                     };
                     self.binance_history.push_back((Instant::now(), price));
                 }

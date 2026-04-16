@@ -5,10 +5,11 @@ use tokio_tungstenite::{connect_async, tungstenite::Message};
 use futures_util::StreamExt;
 
 /// Direction and price from Binance: did the last trade tick up or down, and at what price?
+/// Tuple: (price, quantity, buyer_is_maker).
 #[derive(Debug, Clone, Copy)]
 pub enum BinanceTick {
-    Up(f64),
-    Down(f64),
+    Up(f64, f64, bool),
+    Down(f64, f64, bool),
 }
 
 #[derive(Debug, Deserialize)]
@@ -16,6 +17,12 @@ struct BinanceTradeMessage {
     /// Trade price as a string, e.g. "3456.78"
     #[serde(rename = "p")]
     price: String,
+    #[serde(rename = "q")]
+    quantity: String,
+    /// true = seller is maker (buyer initiated = aggressive buy)
+    /// false = buyer is maker (seller initiated = aggressive sell)
+    #[serde(rename = "m", default)]
+    buyer_is_maker: bool,
 }
 
 pub struct BinanceClient {
@@ -111,12 +118,17 @@ impl BinanceClient {
             Ok(p) => p,
             Err(_) => return,
         };
+        let quantity: f64 = parsed.quantity.parse().unwrap_or(0.0);
+        let buyer_is_maker = parsed.buyer_is_maker;
 
         if let Some(prev) = self.prev_price {
             if price > prev {
-                let _ = self.tick_tx.send(BinanceTick::Up(price));
+                let _ = self.tick_tx.send(BinanceTick::Up(price, quantity, buyer_is_maker));
             } else if price < prev {
-                let _ = self.tick_tx.send(BinanceTick::Down(price));
+                let _ = self.tick_tx.send(BinanceTick::Down(price, quantity, buyer_is_maker));
+            } else {
+                // Same price as previous trade: still emit so downstream can aggregate volume.
+                let _ = self.tick_tx.send(BinanceTick::Up(price, quantity, buyer_is_maker));
             }
         }
 
@@ -140,12 +152,23 @@ mod tests {
 
     #[test]
     fn parses_trade_price_from_json() {
-        let json = r#"{ "e": "trade", "p": "3456.78", "q": "0.5", "T": 1234567890 }"#;
+        let json = r#"{ "e": "trade", "p": "3456.78", "q": "0.5", "m": true, "T": 1234567890 }"#;
         let msg: BinanceTradeMessage =
             serde_json::from_str(json).expect("failed to parse BinanceTradeMessage");
         assert_eq!(msg.price, "3456.78");
+        assert_eq!(msg.quantity, "0.5");
+        assert!(msg.buyer_is_maker);
         let price: f64 = msg.price.parse().expect("failed to parse price as f64");
         assert!((price - 3456.78).abs() < 1e-9);
+        let q: f64 = msg.quantity.parse().expect("qty");
+        assert!((q - 0.5).abs() < 1e-9);
+    }
+
+    #[test]
+    fn parses_trade_without_m_defaults_buyer_is_maker() {
+        let json = r#"{ "e": "trade", "p": "1.0", "q": "1" }"#;
+        let msg: BinanceTradeMessage = serde_json::from_str(json).expect("parse");
+        assert!(!msg.buyer_is_maker);
     }
 
     /// NOTE: This is a real-network integration test. It will open a live
@@ -169,10 +192,9 @@ mod tests {
         .expect("Binance tick channel closed unexpectedly");
 
         match tick {
-            BinanceTick::Up(_) | BinanceTick::Down(_) => {
+            BinanceTick::Up(_, _, _) | BinanceTick::Down(_, _, _) => {
                 // success
             }
         }
     }
 }
-

@@ -349,7 +349,7 @@ const SIGNAL_WINDOW_MS: u128 = 2000;
             };
 
             let price = match tick {
-                BinanceTick::Up(p) | BinanceTick::Down(p) => p,
+                BinanceTick::Up(p, _, _) | BinanceTick::Down(p, _, _) => p,
             };
             let ts = now_millis();
 
