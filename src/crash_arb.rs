@@ -13,7 +13,8 @@ use std::io::Write;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use anyhow::Result;
+use anyhow::{Context, Result};
+use fs2::FileExt;
 use chrono::Utc;
 use tokio::sync::broadcast;
 
@@ -26,14 +27,36 @@ const CSV_PATH: &str = "crash_trades.csv";
 const SIGNAL_CSV_PATH: &str = "crash_signals.csv";
 const CONTEXT_CSV_PATH: &str = "crash_context.csv";
 
+/// Cheap-fill band ceiling (inclusive): touch ask ≤ this trades if not in the skip valley.
+const FILL_LOW_MAX: f64 = 0.30;
+/// Exclusive bounds for the low-EV “valley” band: `(VALLEY_MIN_EXCLUSIVE, VALLEY_MAX_EXCLUSIVE)` skips.
+const VALLEY_MIN_EXCLUSIVE: f64 = FILL_LOW_MAX;
+const VALLEY_MAX_EXCLUSIVE: f64 = 0.50;
+/// Touch ask above this skips (exclusive): `FILL_HIGH_MAX` still trades.
+const FILL_HIGH_MAX: f64 = 0.70;
+
+/// Opens the CSV for append (creating if missing) and takes an exclusive advisory lock.
+/// Held for the lifetime of the returned `File` so only one `crash_arb` can run against these paths.
+fn lock_crash_csv_append(path: &'static str) -> Result<std::fs::File> {
+    let file = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .with_context(|| format!("failed to open {path} for advisory lock"))?;
+    file.try_lock_exclusive().with_context(|| {
+        format!(
+            "could not acquire exclusive advisory lock on {path} (another crash_arb may be running)"
+        )
+    })?;
+    Ok(file)
+}
+
 #[derive(Debug, Clone)]
 pub struct CrashArbConfig {
     /// Target position size in USDC for a full fill.
     pub position_size_usdc: f64,
     /// Reserved (not used by Strategy 3 signal); kept for CLI compatibility.
     pub min_fill_usdc: f64,
-    /// Reject entry if the touch ask exceeds this price.
-    pub max_fill_price: f64,
 }
 
 impl Default for CrashArbConfig {
@@ -41,7 +64,6 @@ impl Default for CrashArbConfig {
         Self {
             position_size_usdc: 20.0,
             min_fill_usdc: 1.0,
-            max_fill_price: 0.60,
         }
     }
 }
@@ -97,31 +119,47 @@ fn write_crash_signal_csv(
     fill_usdc: f64,
 ) {
     let path = SIGNAL_CSV_PATH;
-    let write_header = !std::path::Path::new(path).exists();
-    if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(path) {
-        if write_header {
-            let _ = writeln!(
-                file,
-                "timestamp,market_slug,time_remaining_ms,fill_price,fill_liquidity,liq_ratio,yes_ask,yes_ask_liquidity,no_ask,no_ask_liquidity,side,reason,fill_usdc"
-            );
+    let mut file = match OpenOptions::new().create(true).append(true).open(path) {
+        Ok(f) => f,
+        Err(e) => {
+            eprintln!("crash_arb: failed to open {path} for append: {e}");
+            return;
         }
-        let _ = writeln!(
-            file,
-            "{},{},{},{:.8},{:.8},{:.8},{:.8},{:.8},{:.8},{:.8},{},{},{:.8}",
-            timestamp,
-            market_slug,
-            tr_ms,
-            fill_price,
-            fill_liquidity,
-            liq_ratio,
-            yes_ask,
-            yes_ask_liquidity,
-            no_ask,
-            no_ask_liquidity,
-            side,
-            reason,
-            fill_usdc
-        );
+    };
+    let needs_header = match file.metadata() {
+        Ok(m) => m.len() == 0,
+        Err(e) => {
+            eprintln!("crash_arb: failed to stat {path}: {e}");
+            return;
+        }
+    };
+    if needs_header {
+        if let Err(e) = writeln!(
+            &mut file,
+            "timestamp,market_slug,time_remaining_ms,fill_price,fill_liquidity,liq_ratio,yes_ask,yes_ask_liquidity,no_ask,no_ask_liquidity,side,reason,fill_usdc"
+        ) {
+            eprintln!("crash_arb: failed to write header to {path}: {e}");
+            return;
+        }
+    }
+    if let Err(e) = writeln!(
+        &mut file,
+        "{},{},{},{:.8},{:.8},{:.8},{:.8},{:.8},{:.8},{:.8},{},{},{:.8}",
+        timestamp,
+        market_slug,
+        tr_ms,
+        fill_price,
+        fill_liquidity,
+        liq_ratio,
+        yes_ask,
+        yes_ask_liquidity,
+        no_ask,
+        no_ask_liquidity,
+        side,
+        reason,
+        fill_usdc
+    ) {
+        eprintln!("crash_arb: failed to write signal row to {path}: {e}");
     }
 }
 
@@ -213,6 +251,11 @@ pub struct CrashArbStrategy {
     pub wins: u64,
     pub losses: u64,
     pub total_pnl_usdc: f64,
+
+    /// Advisory exclusive locks on CSV paths (held until strategy drop).
+    _csv_lock_trades: std::fs::File,
+    _csv_lock_signals: std::fs::File,
+    _csv_lock_context: std::fs::File,
 }
 
 impl CrashArbStrategy {
@@ -227,6 +270,10 @@ impl CrashArbStrategy {
         paper: bool,
         cfg: CrashArbConfig,
     ) -> Result<Self> {
+        let _csv_lock_trades = lock_crash_csv_append(CSV_PATH)?;
+        let _csv_lock_signals = lock_crash_csv_append(SIGNAL_CSV_PATH)?;
+        let _csv_lock_context = lock_crash_csv_append(CONTEXT_CSV_PATH)?;
+
         let book_rx = market_manager.subscribe_books();
         let market_change_rx = market_manager.subscribe_market_changes();
 
@@ -276,13 +323,15 @@ impl CrashArbStrategy {
             wins: 0,
             losses: 0,
             total_pnl_usdc: 0.0,
+            _csv_lock_trades,
+            _csv_lock_signals,
+            _csv_lock_context,
         })
     }
 
     fn open_crash_trades_csv_append(path: &str) -> Result<std::fs::File> {
-        let exists = std::path::Path::new(path).exists();
         let mut file = OpenOptions::new().create(true).append(true).open(path)?;
-        if !exists {
+        if file.metadata()?.len() == 0 {
             writeln!(
                 file,
                 "timestamp_ms,market_slug,time_remaining_ms,fill_price,fill_liquidity,shares_bought,cost_usdc,liq_ratio_at_entry,side,resolved,pnl_usdc"
@@ -307,9 +356,8 @@ impl CrashArbStrategy {
     }
 
     fn open_crash_context_csv_append(path: &str) -> Result<std::fs::File> {
-        let exists = std::path::Path::new(path).exists();
         let mut file = OpenOptions::new().create(true).append(true).open(path)?;
-        if !exists {
+        if file.metadata()?.len() == 0 {
             writeln!(
                 file,
                 "timestamp,market_slug,time_remaining_ms,reason,btc_price,strike_price,btc_distance_from_strike,btc_change_5s,btc_change_10s,oracle_price,oracle_lag,yes_ask,yes_bid,yes_mid,no_ask,no_bid,no_mid,yes_ask_liquidity,no_ask_liquidity,liq_ratio,liq_ratio_max_in_window,flood_duration_ms,side,fill_price,fill_usdc,binance_volume_5s,buyer_ratio_5s,up_total_bid_depth,up_total_ask_depth,up_bid_levels,up_ask_levels,down_total_bid_depth,down_total_ask_depth,down_bid_levels,down_ask_levels"
@@ -443,51 +491,58 @@ impl CrashArbStrategy {
 
         // fill_price semantics (research-only):
         // - traded / partial_fill: actual entry fill price
-        // - above_price_cap: rejected ask price (cap trigger)
+        // - invalid_price_state / above_max_fill / skip_valley_low: rejected touch ask (fill gates)
         // - all other reasons: 0.0
         let _ = (reason, fill_price); // reason is logged; keep comment tightly coupled.
 
         let path = CONTEXT_CSV_PATH;
-        if let Ok(mut file) = Self::open_crash_context_csv_append(path) {
-            let _ = writeln!(
-                file,
-                "{},{},{},{},{:.8},{:.8},{:.8},{:.8},{:.8},{:.8},{:.8},{:.8},{:.8},{:.8},{:.8},{:.8},{:.8},{:.8},{:.8},{:.8},{:.8},{},{:.8},{:.8},{:.8},{:.8},{:.8},{:.8},{:.8},{:.8},{},{},{},{},{}",
-                ts,
-                market_slug,
-                tr_ms,
-                reason,
-                btc_price,
-                strike_price,
-                btc_distance_from_strike,
-                btc_change_5s,
-                btc_change_10s,
-                oracle_price,
-                oracle_lag,
-                self.last_yes_ask,
-                self.last_yes_bid,
-                yes_mid,
-                self.last_no_ask,
-                self.last_no_bid,
-                no_mid,
-                self.last_yes_ask_liquidity,
-                self.last_no_ask_liquidity,
-                liq_ratio,
-                liq_ratio_max_in_window,
-                flood_duration_ms,
-                side,
-                fill_price,
-                fill_usdc,
-                binance_volume_5s,
-                buyer_ratio_5s,
-                up_total_bid_depth,
-                up_total_ask_depth,
-                up_bid_levels,
-                up_ask_levels,
-                down_total_bid_depth,
-                down_total_ask_depth,
-                down_bid_levels,
-                down_ask_levels
-            );
+        let mut file = match Self::open_crash_context_csv_append(path) {
+            Ok(f) => f,
+            Err(e) => {
+                eprintln!("crash_arb: failed to open {path} for append: {e}");
+                return;
+            }
+        };
+        if let Err(e) = writeln!(
+            &mut file,
+            "{},{},{},{},{:.8},{:.8},{:.8},{:.8},{:.8},{:.8},{:.8},{:.8},{:.8},{:.8},{:.8},{:.8},{:.8},{:.8},{:.8},{:.8},{:.8},{},{:.8},{:.8},{:.8},{:.8},{:.8},{:.8},{:.8},{:.8},{},{},{},{},{}",
+            ts,
+            market_slug,
+            tr_ms,
+            reason,
+            btc_price,
+            strike_price,
+            btc_distance_from_strike,
+            btc_change_5s,
+            btc_change_10s,
+            oracle_price,
+            oracle_lag,
+            self.last_yes_ask,
+            self.last_yes_bid,
+            yes_mid,
+            self.last_no_ask,
+            self.last_no_bid,
+            no_mid,
+            self.last_yes_ask_liquidity,
+            self.last_no_ask_liquidity,
+            liq_ratio,
+            liq_ratio_max_in_window,
+            flood_duration_ms,
+            side,
+            fill_price,
+            fill_usdc,
+            binance_volume_5s,
+            buyer_ratio_5s,
+            up_total_bid_depth,
+            up_total_ask_depth,
+            up_bid_levels,
+            up_ask_levels,
+            down_total_bid_depth,
+            down_total_ask_depth,
+            down_bid_levels,
+            down_ask_levels
+        ) {
+            eprintln!("crash_arb: failed to write context row to {path}: {e}");
         }
     }
 
@@ -1039,6 +1094,65 @@ impl CrashArbStrategy {
             return Ok(());
         }
 
+        let btc_price = self.last_binance_price;
+        let strike = self.strike_price.unwrap();
+
+        if btc_price <= 0.0 || strike <= 0.0 {
+            self.write_signal_and_context(
+                &ts,
+                &market.slug,
+                tr_ms,
+                fill_price,
+                liq,
+                liq_ratio,
+                side.as_str(),
+                "invalid_price_state",
+                0.0,
+            );
+            self.push_event(format!(
+                "Skipped: invalid price state — btc {:.8} strike {:.8}.",
+                btc_price, strike
+            ));
+            return Ok(());
+        }
+
+        if fill_price > FILL_HIGH_MAX {
+            self.write_signal_and_context(
+                &ts,
+                &market.slug,
+                tr_ms,
+                fill_price,
+                liq,
+                liq_ratio,
+                side.as_str(),
+                "above_max_fill",
+                0.0,
+            );
+            self.push_event(format!(
+                "Skipped: above max fill — ask {:.4} > {:.4}.",
+                fill_price, FILL_HIGH_MAX
+            ));
+            return Ok(());
+        }
+        if fill_price > VALLEY_MIN_EXCLUSIVE && fill_price < VALLEY_MAX_EXCLUSIVE {
+            self.write_signal_and_context(
+                &ts,
+                &market.slug,
+                tr_ms,
+                fill_price,
+                liq,
+                liq_ratio,
+                side.as_str(),
+                "skip_valley_low",
+                0.0,
+            );
+            self.push_event(format!(
+                "Skipped: valley band — ask {:.4} in ({:.2}, {:.2}) (skip_valley_low).",
+                fill_price, VALLEY_MIN_EXCLUSIVE, VALLEY_MAX_EXCLUSIVE
+            ));
+            return Ok(());
+        }
+
         // Use the configured max size for the existing out-of-range guard.
         let (shares, _fee_shares) = sizing::usdc_to_shares(self.cfg.position_size_usdc, fill_price);
         let fill_liq_usdc = fill_price * liq;
@@ -1054,26 +1168,6 @@ impl CrashArbStrategy {
                     "price_out_of_range",
                 );
             }
-            return Ok(());
-        }
-
-        // Price cap: reject fills above configured maximum.
-        if fill_price > self.cfg.max_fill_price {
-            self.write_signal_and_context(
-                &ts,
-                &market.slug,
-                tr_ms,
-                fill_price,
-                liq,
-                liq_ratio,
-                side.as_str(),
-                "above_price_cap",
-                0.0,
-            );
-            self.push_event(format!(
-                "Skipped: above price cap — ask {:.4} > max {:.4}.",
-                fill_price, self.cfg.max_fill_price
-            ));
             return Ok(());
         }
 
@@ -1210,24 +1304,13 @@ impl CrashArbStrategy {
     }
 
     async fn flush_pending_for_slug(&mut self, slug: &str, _final_binance: f64) -> Result<()> {
-        eprintln!(
-            "flush_pending_for_slug: enter slug={:?} pending.is_some()={}",
-            slug,
-            self.pending.is_some(),
-        );
         let pending = match self.pending.take() {
             Some(p) if p.market_slug == slug => p,
             Some(p) => {
-                eprintln!(
-                    "flush_pending_for_slug: return without write: pending slug mismatch (pending={:?} arg={:?}), restored pending",
-                    p.market_slug,
-                    slug
-                );
                 self.pending = Some(p);
                 return Ok(());
             }
             None => {
-                eprintln!("flush_pending_for_slug: return without write: no pending");
                 return Ok(());
             }
         };
@@ -1267,8 +1350,12 @@ impl CrashArbStrategy {
             self.total_pnl_usdc += pnl_usdc;
         }
 
-        let mut file = Self::open_crash_trades_csv_append(CSV_PATH)?;
-        writeln!(
+        let path = CSV_PATH;
+        let mut file = Self::open_crash_trades_csv_append(path).map_err(|e| {
+            eprintln!("crash_arb: failed to open {path} for trade flush: {e}");
+            e
+        })?;
+        if let Err(e) = writeln!(
             &mut file,
             "{},{},{},{:.8},{:.8},{:.8},{:.8},{:.8},{},{},{}",
             pending.timestamp_ms,
@@ -1282,8 +1369,14 @@ impl CrashArbStrategy {
             pending.side.as_str(),
             resolved,
             pnl_usdc
-        )?;
-        file.flush()?;
+        ) {
+            eprintln!("crash_arb: failed to write trade row to {path}: {e}");
+            return Err(e.into());
+        }
+        if let Err(e) = file.flush() {
+            eprintln!("crash_arb: failed to flush {path}: {e}");
+            return Err(e.into());
+        }
 
         if resolved == "pending_manual" {
             self.push_event(format!(

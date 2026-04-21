@@ -25,7 +25,14 @@ Handles all documented logging bugs:
 Usage: python3 analyze.py
 """
 
-from typing import Optional
+from __future__ import annotations
+
+import csv
+import os
+import sys
+import tempfile
+from collections import Counter
+from typing import Literal, Optional
 
 import polars as pl
 import numpy as np
@@ -40,6 +47,353 @@ warnings.filterwarnings("ignore")
 TRADES_FILE  = "crash_trades.csv"
 CONTEXT_FILE = "crash_context.csv"
 SIGNALS_FILE = "crash_signals.csv"
+
+# ── crash_context.csv schema (must match src/crash_arb.rs header) ─────────────
+SESSION4_NUM_FIELDS = 25
+SESSION5_NUM_FIELDS = 35
+REASON_COL_IDX = 3
+SLUG_COL_IDX = 1
+
+SESSION5_COLUMNS = (
+    "timestamp",
+    "market_slug",
+    "time_remaining_ms",
+    "reason",
+    "btc_price",
+    "strike_price",
+    "btc_distance_from_strike",
+    "btc_change_5s",
+    "btc_change_10s",
+    "oracle_price",
+    "oracle_lag",
+    "yes_ask",
+    "yes_bid",
+    "yes_mid",
+    "no_ask",
+    "no_bid",
+    "no_mid",
+    "yes_ask_liquidity",
+    "no_ask_liquidity",
+    "liq_ratio",
+    "liq_ratio_max_in_window",
+    "flood_duration_ms",
+    "side",
+    "fill_price",
+    "fill_usdc",
+    "binance_volume_5s",
+    "buyer_ratio_5s",
+    "up_total_bid_depth",
+    "up_total_ask_depth",
+    "up_bid_levels",
+    "up_ask_levels",
+    "down_total_bid_depth",
+    "down_total_ask_depth",
+    "down_bid_levels",
+    "down_ask_levels",
+)
+
+# Rows where the strategy evaluated entry against actual book state: two executed
+# trades; four entry attempts blocked by book conditions (price cap, stale quote,
+# thin liquidity, ask outside valid range). All six are decision-relevant snapshots.
+ENTRY_SIGNAL_REASONS = frozenset(
+    {
+        "traded",
+        "partial_fill",
+        "above_price_cap",
+        "signal_stale",
+        "insufficient_liquidity",
+        "price_out_of_range",
+    }
+)
+
+ContextReduction = Literal["entry_signal_first", "min_positive_time_remaining"]
+
+AUDIT_MAX_MALFORMED_FRACTION = 0.5
+# Plan: flag when unique entry-signal slugs fall far below ~200 (feasibility for MI/LOO).
+# Override: AUDIT_MIN_ENTRY_SIGNAL_MARKETS=200
+AUDIT_MIN_ENTRY_SIGNAL_MARKETS = int(
+    os.environ.get("AUDIT_MIN_ENTRY_SIGNAL_MARKETS", "150")
+)
+
+
+def _is_context_header_row(row: list[str]) -> bool:
+    """True if this looks like the crash_context.csv header line."""
+    return (
+        len(row) >= 2
+        and row[0] == "timestamp"
+        and row[1] == "market_slug"
+    )
+
+
+def _percentile(sorted_vals: list, q: float) -> float:
+    if not sorted_vals:
+        return float("nan")
+    i = int(round((len(sorted_vals) - 1) * q))
+    i = max(0, min(i, len(sorted_vals) - 1))
+    return float(sorted_vals[i])
+
+
+def audit_context_csv(path: str = CONTEXT_FILE) -> dict:
+    """Stream crash_context.csv: field counts, reasons, rows/slug; enforce hard gates.
+
+    Does not use truncate_ragged_lines / ignore_errors. Invalid rows are counted only.
+    """
+    field_hist: Counter = Counter()
+    reason_hist: Counter = Counter()
+    slug_hist: Counter = Counter()
+    lines_total = 0
+    structurally_valid = 0
+    malformed = 0
+    entry_signal_slugs: set[str] = set()
+
+    with open(path, newline="") as f:
+        reader = csv.reader(f)
+        first = True
+        for row in reader:
+            lines_total += 1
+            if first:
+                first = False
+                if _is_context_header_row(row):
+                    n = len(row)
+                    field_hist[n] += 1
+                    if n not in (SESSION4_NUM_FIELDS, SESSION5_NUM_FIELDS):
+                        malformed += 1
+                    continue
+            n = len(row)
+            field_hist[n] += 1
+            if n not in (SESSION4_NUM_FIELDS, SESSION5_NUM_FIELDS):
+                malformed += 1
+                continue
+            structurally_valid += 1
+            if n == SESSION4_NUM_FIELDS:
+                row = row + [""] * (SESSION5_NUM_FIELDS - SESSION4_NUM_FIELDS)
+            reason = (row[REASON_COL_IDX] or "").strip()
+            slug = (row[SLUG_COL_IDX] or "").strip()
+            reason_hist[reason] += 1
+            slug_hist[slug] += 1
+            if reason in ENTRY_SIGNAL_REASONS and slug:
+                entry_signal_slugs.add(slug)
+            if reason and reason.isdigit():
+                pass  # numeric-looking reason — rare after strict filter; could log
+
+    malformed_frac = (malformed / lines_total) if lines_total else 0.0
+    n_entry_markets = len(entry_signal_slugs)
+    per_slug_counts = list(slug_hist.values()) if slug_hist else []
+    per_slug_sorted = sorted(per_slug_counts)
+
+    print("\n" + "═" * 70)
+    print("  AUDIT — crash_context.csv (strict structural scan)")
+    print("═" * 70)
+    print(f"  Lines scanned (incl. header)     : {lines_total}")
+    print(f"  Structurally valid rows (25/35) : {structurally_valid}")
+    print(f"  Malformed rows                   : {malformed}  ({malformed_frac:.1%} of lines)")
+    print(f"  Unique market_slug (valid rows)  : {len(slug_hist)}")
+    print(f"  Unique slugs w/ entry-signal row : {n_entry_markets}  (reason in ENTRY_SIGNAL_REASONS)")
+    print("\n  Field-count distribution (len -> count):")
+    for fc, ct in sorted(field_hist.items()):
+        print(f"    {fc:>3} fields: {ct:>8}")
+
+    print("\n  Top reason codes (structurally valid rows only):")
+    total_r = sum(reason_hist.values()) or 1
+    for reason, ct in reason_hist.most_common(25):
+        print(f"    {reason[:40]!s:<42} {ct:>8}  ({ct / total_r:.1%})")
+
+    if per_slug_sorted:
+        print("\n  Rows per market_slug (valid rows):")
+        print(
+            f"    min={min(per_slug_sorted)}  max={max(per_slug_sorted)}  "
+            f"median={_percentile(per_slug_sorted, 0.5):.1f}  "
+            f"p90={_percentile(per_slug_sorted, 0.9):.1f}  "
+            f"p99={_percentile(per_slug_sorted, 0.99):.1f}"
+        )
+        top_slugs = slug_hist.most_common(8)
+        print("    Top slugs by row count:")
+        for slug, ct in top_slugs:
+            print(f"      {slug[:56]!s}  {ct}")
+
+    gate_ok = True
+    if malformed_frac > AUDIT_MAX_MALFORMED_FRACTION:
+        print(
+            f"\n  AUDIT HARD GATE FAILED: malformed fraction {malformed_frac:.1%} "
+            f"> {AUDIT_MAX_MALFORMED_FRACTION:.0%} — fix CSV writer or data before analysis."
+        )
+        gate_ok = False
+    if n_entry_markets < AUDIT_MIN_ENTRY_SIGNAL_MARKETS:
+        print(
+            f"\n  AUDIT HARD GATE FAILED: only {n_entry_markets} markets with entry-signal "
+            f"reason rows (< {AUDIT_MIN_ENTRY_SIGNAL_MARKETS}) — insufficient volume for MI / LOO."
+        )
+        gate_ok = False
+    if gate_ok:
+        print("\n  Audit gate: OK")
+
+    return {
+        "lines_total": lines_total,
+        "structurally_valid": structurally_valid,
+        "malformed": malformed,
+        "malformed_frac": malformed_frac,
+        "field_hist": field_hist,
+        "reason_hist": reason_hist,
+        "slug_hist": slug_hist,
+        "n_entry_signal_markets": n_entry_markets,
+        "gate_ok": gate_ok,
+    }
+
+
+def _stream_strict_context_to_temp(path: str) -> tuple[str, dict]:
+    """Write only 25- and 35-field rows to a temp CSV with canonical SESSION5 header."""
+    valid_written = 0
+    with open(path, newline="") as f_in, tempfile.NamedTemporaryFile(
+        mode="w", suffix=".csv", delete=False, newline=""
+    ) as f_out:
+        writer = csv.writer(f_out)
+        writer.writerow(SESSION5_COLUMNS)
+        reader = csv.reader(f_in)
+        first = True
+        for row in reader:
+            if first:
+                first = False
+                if _is_context_header_row(row):
+                    continue
+            n = len(row)
+            if n == SESSION4_NUM_FIELDS:
+                row = row + [""] * (SESSION5_NUM_FIELDS - SESSION4_NUM_FIELDS)
+            elif n == SESSION5_NUM_FIELDS:
+                pass
+            else:
+                continue
+            writer.writerow(row)
+            valid_written += 1
+        temp_path = f_out.name
+    return temp_path, {"valid_rows_written": valid_written}
+
+
+def _finalize_context_dataframe(context: pl.DataFrame) -> pl.DataFrame:
+    """Casts, Session 5 null-safety, derived depth, utc_hour."""
+    cast_cols = [
+        pl.col("btc_price").cast(pl.Float64, strict=False),
+        pl.col("strike_price").cast(pl.Float64, strict=False),
+        pl.col("btc_distance_from_strike").cast(pl.Float64, strict=False),
+        pl.col("btc_change_5s").cast(pl.Float64, strict=False),
+        pl.col("btc_change_10s").cast(pl.Float64, strict=False),
+        pl.col("oracle_price").cast(pl.Float64, strict=False),
+        pl.col("oracle_lag").cast(pl.Float64, strict=False),
+        pl.col("yes_ask").cast(pl.Float64, strict=False),
+        pl.col("yes_bid").cast(pl.Float64, strict=False),
+        pl.col("yes_mid").cast(pl.Float64, strict=False),
+        pl.col("no_ask").cast(pl.Float64, strict=False),
+        pl.col("no_bid").cast(pl.Float64, strict=False),
+        pl.col("no_mid").cast(pl.Float64, strict=False),
+        pl.col("yes_ask_liquidity").cast(pl.Float64, strict=False),
+        pl.col("no_ask_liquidity").cast(pl.Float64, strict=False),
+        pl.col("liq_ratio").cast(pl.Float64, strict=False),
+        pl.col("liq_ratio_max_in_window").cast(pl.Float64, strict=False).clip(0, 9999),
+        pl.col("flood_duration_ms").cast(pl.Float64, strict=False),
+        pl.col("fill_price").cast(pl.Float64, strict=False),
+        pl.col("fill_usdc").cast(pl.Float64, strict=False),
+        pl.col("time_remaining_ms").cast(pl.Float64, strict=False),
+    ]
+    context = context.with_columns(cast_cols)
+
+    s5_cols = {
+        "binance_volume_5s": pl.Float64,
+        "buyer_ratio_5s": pl.Float64,
+        "up_total_bid_depth": pl.Float64,
+        "up_total_ask_depth": pl.Float64,
+        "up_bid_levels": pl.Float64,
+        "up_ask_levels": pl.Float64,
+        "down_total_bid_depth": pl.Float64,
+        "down_total_ask_depth": pl.Float64,
+        "down_bid_levels": pl.Float64,
+        "down_ask_levels": pl.Float64,
+    }
+    for col_name, col_type in s5_cols.items():
+        if col_name in context.columns:
+            context = context.with_columns(pl.col(col_name).cast(col_type, strict=False))
+        else:
+            context = context.with_columns(pl.lit(None).cast(col_type).alias(col_name))
+
+    context = context.with_columns([
+        (pl.col("up_total_bid_depth") / (pl.col("down_total_bid_depth") + 1e-9)).alias(
+            "depth_bid_ratio"
+        ),
+        (pl.col("up_total_ask_depth") / (pl.col("down_total_ask_depth") + 1e-9)).alias(
+            "depth_ask_ratio"
+        ),
+        (pl.col("up_ask_levels") - pl.col("up_bid_levels")).alias("up_level_imbalance"),
+    ])
+
+    context = context.with_columns(
+        pl.col("timestamp").str.slice(11, 2).cast(pl.Int32, strict=False).alias("utc_hour")
+    )
+    return context
+
+
+def _apply_context_reduction(df: pl.DataFrame, reduction: ContextReduction) -> pl.DataFrame:
+    """One row per market_slug after strike filter."""
+    if reduction == "entry_signal_first":
+        return (
+            df.filter(pl.col("reason").is_in(list(ENTRY_SIGNAL_REASONS)))
+            .sort(["market_slug", "timestamp"])
+            .group_by("market_slug")
+            .first()
+        )
+    if reduction == "min_positive_time_remaining":
+        return (
+            df.filter(
+                pl.col("time_remaining_ms").is_not_null()
+                & (pl.col("time_remaining_ms") > 0)
+            )
+            .sort(["market_slug", "time_remaining_ms", "timestamp"])
+            .group_by("market_slug")
+            .first()
+        )
+    raise ValueError(f"unknown reduction: {reduction!r}")
+
+
+def load_context(
+    path: str = CONTEXT_FILE,
+    *,
+    reduction: ContextReduction,
+    print_stats: bool = True,
+) -> pl.DataFrame:
+    """Load context CSV via strict 25/35-field filter only (no ragged-line salvage).
+
+    Excluded from entry feature path by definition: outside_window, no_book,
+    ratio_in_range, no_strike — rows with those reasons never enter ENTRY_SIGNAL_REASONS.
+
+    Per-market reduction:
+      entry_signal_first — first row (min timestamp) among ENTRY_SIGNAL_REASONS per slug.
+      min_positive_time_remaining — min positive TR; tie-break min timestamp.
+    """
+    temp_path, stream_info = _stream_strict_context_to_temp(path)
+    try:
+        raw = pl.read_csv(temp_path, infer_schema_length=0)
+    finally:
+        os.unlink(temp_path)
+
+    n_read = len(raw)
+    context = _finalize_context_dataframe(raw)
+    before_strike = len(context)
+    context = context.filter(
+        pl.col("strike_price").is_not_null() & (pl.col("strike_price") > 0)
+    )
+    after_strike = len(context)
+
+    context = _apply_context_reduction(context, reduction)
+    after_dedup = len(context)
+
+    if print_stats:
+        print("\n  ── load_context() ────────────────────────────────────────────────")
+        print(f"  Path                    : {path}")
+        print(f"  Reduction               : {reduction}")
+        print(f"  Valid rows (strict CSV) : {stream_info['valid_rows_written']}")
+        print(f"  Polars rows             : {n_read}")
+        print(f"  After strike_price > 0  : {after_strike}  (dropped {before_strike - after_strike})")
+        print(f"  After dedup (1/slug)    : {after_dedup}  unique market_slug")
+
+    return context
+
 
 def section(title):
     print(f"\n{'═'*70}")
@@ -104,86 +458,6 @@ def load_signals():
     return signals
 
 
-def load_context():
-    """Load context CSV with all documented bug fixes.
-    Handles both Session 4 (25 cols) and Session 5 (35 cols) formats."""
-    try:
-        context = pl.read_csv(CONTEXT_FILE, infer_schema_length=0)
-    except Exception:
-        context = pl.read_csv(
-            CONTEXT_FILE,
-            infer_schema_length=0,
-            truncate_ragged_lines=True,
-            ignore_errors=True,
-        )
-
-    # Core columns (always present)
-    cast_cols = [
-        pl.col("btc_price").cast(pl.Float64, strict=False),
-        pl.col("strike_price").cast(pl.Float64, strict=False),
-        pl.col("btc_distance_from_strike").cast(pl.Float64, strict=False),
-        pl.col("btc_change_5s").cast(pl.Float64, strict=False),
-        pl.col("btc_change_10s").cast(pl.Float64, strict=False),
-        pl.col("oracle_price").cast(pl.Float64, strict=False),
-        pl.col("oracle_lag").cast(pl.Float64, strict=False),
-        pl.col("yes_ask").cast(pl.Float64, strict=False),
-        pl.col("yes_bid").cast(pl.Float64, strict=False),
-        pl.col("yes_mid").cast(pl.Float64, strict=False),
-        pl.col("no_ask").cast(pl.Float64, strict=False),
-        pl.col("no_bid").cast(pl.Float64, strict=False),
-        pl.col("no_mid").cast(pl.Float64, strict=False),
-        pl.col("yes_ask_liquidity").cast(pl.Float64, strict=False),
-        pl.col("no_ask_liquidity").cast(pl.Float64, strict=False),
-        pl.col("liq_ratio").cast(pl.Float64, strict=False),
-        pl.col("liq_ratio_max_in_window").cast(pl.Float64, strict=False).clip(0, 9999),
-        pl.col("flood_duration_ms").cast(pl.Float64, strict=False),
-        pl.col("fill_price").cast(pl.Float64, strict=False),
-        pl.col("fill_usdc").cast(pl.Float64, strict=False),
-        pl.col("time_remaining_ms").cast(pl.Float64, strict=False),
-    ]
-    context = context.with_columns(cast_cols)
-
-    # Session 5 columns (may not exist in older data)
-    s5_cols = {
-        "binance_volume_5s": pl.Float64,
-        "buyer_ratio_5s": pl.Float64,
-        "up_total_bid_depth": pl.Float64,
-        "up_total_ask_depth": pl.Float64,
-        "up_bid_levels": pl.Float64,
-        "up_ask_levels": pl.Float64,
-        "down_total_bid_depth": pl.Float64,
-        "down_total_ask_depth": pl.Float64,
-        "down_bid_levels": pl.Float64,
-        "down_ask_levels": pl.Float64,
-    }
-    for col_name, col_type in s5_cols.items():
-        if col_name in context.columns:
-            context = context.with_columns(
-                pl.col(col_name).cast(col_type, strict=False)
-            )
-        else:
-            context = context.with_columns(
-                pl.lit(None).cast(col_type).alias(col_name)
-            )
-
-    # Derived depth features (only meaningful when depth data exists)
-    context = context.with_columns([
-        # Total depth ratio: up bid depth vs down bid depth
-        (pl.col("up_total_bid_depth") / (pl.col("down_total_bid_depth") + 1e-9))
-          .alias("depth_bid_ratio"),
-        # Ask depth imbalance: which side has more sell pressure
-        (pl.col("up_total_ask_depth") / (pl.col("down_total_ask_depth") + 1e-9))
-          .alias("depth_ask_ratio"),
-        # Level count asymmetry for UP token
-        (pl.col("up_ask_levels") - pl.col("up_bid_levels")).alias("up_level_imbalance"),
-    ])
-
-    context = context.with_columns(
-        pl.col("timestamp").str.slice(11, 2).cast(pl.Int32, strict=False).alias("utc_hour")
-    )
-    return context
-
-
 def load_trades():
     """Load trades CSV with correct win derivation."""
     trades = pl.read_csv(TRADES_FILE, infer_schema_length=0).with_columns([
@@ -216,44 +490,52 @@ def build_combined():
       - Best available features (context > signals)
       - Best available resolution (trades > context > signals)
       - Source tags so we know where each value came from
-    """
-    signals = load_signals()
-    context = load_context()
-    trades  = load_trades()
 
-    # ── Context — closest to expiry per market (for resolution) ──────
+    Context CSV (Approach A): strict 25/35-field rows only. Entry features from
+    first ENTRY_SIGNAL_REASONS row per market; resolution from min positive
+    time_remaining_ms (tie-break min timestamp). Inner-join on market_slug.
+    """
+    audit = audit_context_csv(CONTEXT_FILE)
+    if not audit["gate_ok"]:
+        sys.exit(1)
+
+    signals = load_signals()
+    ctx_entry = load_context(CONTEXT_FILE, reduction="entry_signal_first")
+    ctx_res = load_context(CONTEXT_FILE, reduction="min_positive_time_remaining")
+    trades = load_trades()
+
+    # ── Context — resolution from min-positive-TR snapshot per market ─
     ctx_resolution = (
-        context
-        .filter(pl.col("btc_price").is_not_null() & (pl.col("btc_price") > 0) &
-                pl.col("strike_price").is_not_null() & (pl.col("strike_price") > 0))
-        .sort(["market_slug", "time_remaining_ms", "timestamp"],
-              descending=[False, False, True])
-        .group_by("market_slug").first()
+        ctx_res.filter(
+            pl.col("btc_price").is_not_null()
+            & (pl.col("btc_price") > 0)
+            & pl.col("strike_price").is_not_null()
+            & (pl.col("strike_price") > 0)
+        )
         .with_columns(
             pl.when(pl.col("btc_price") >= pl.col("strike_price"))
-              .then(pl.lit(1)).otherwise(pl.lit(0))
-              .alias("ctx_resolved_up")
+            .then(pl.lit(1))
+            .otherwise(pl.lit(0))
+            .alias("ctx_resolved_up")
         )
-        .select(["market_slug", "ctx_resolved_up",
-                 pl.col("time_remaining_ms").alias("ctx_final_tr_ms")])
+        .select(
+            [
+                "market_slug",
+                "ctx_resolved_up",
+                pl.col("time_remaining_ms").alias("ctx_final_tr_ms"),
+            ]
+        )
     )
 
-    # ── Context — entry-time features per market ─────────────────────
-    # Prefer traded/partial_fill rows (actual entry conditions)
-    ctx_traded = (
-        context
-        .filter(pl.col("reason").is_in(["traded", "partial_fill"]))
-        .sort(["market_slug", "timestamp"])
-        .group_by("market_slug").first()
+    # ── Context — entry features (ENTRY_SIGNAL_REASONS) + resolution cols ─
+    ctx_features = (
+        ctx_entry.join(ctx_resolution, on="market_slug", how="inner")
+        .with_columns(pl.lit("context").alias("feature_source"))
     )
-    ctx_other = (
-        context
-        .filter(~pl.col("market_slug").is_in(ctx_traded["market_slug"]))
-        .sort(["market_slug", "timestamp"])
-        .group_by("market_slug").first()
+    print(
+        f"\n  Context Approach A: entry_slugs={len(ctx_entry)}  "
+        f"resolution_slugs={len(ctx_res)}  inner_join={len(ctx_features)}"
     )
-    ctx_features = pl.concat([ctx_traded, ctx_other])
-    ctx_features = ctx_features.with_columns(pl.lit("context").alias("feature_source"))
 
     # ── Signals — closest to expiry per market (for resolution) ──────
     sig_resolution = (
@@ -301,7 +583,7 @@ def build_combined():
 
     # ── Assemble: one row per market ─────────────────────────────────
 
-    # Context features with all columns
+    # Context features with all columns (+ ctx resolution from inner join)
     ctx_out = ctx_features.select([
         "market_slug", "yes_ask", "no_ask", "yes_ask_liquidity",
         "no_ask_liquidity", "liq_ratio", "time_remaining_ms",
@@ -320,6 +602,7 @@ def build_combined():
         "down_bid_levels", "down_ask_levels",
         # Derived depth
         "depth_bid_ratio", "depth_ask_ratio", "up_level_imbalance",
+        "ctx_resolved_up", "ctx_final_tr_ms",
     ])
 
     # Signals features: shared cols + nulls for context-exclusive columns
@@ -357,15 +640,15 @@ def build_combined():
         pl.lit(None).cast(pl.Float64).alias("depth_bid_ratio"),
         pl.lit(None).cast(pl.Float64).alias("depth_ask_ratio"),
         pl.lit(None).cast(pl.Float64).alias("up_level_imbalance"),
+        pl.lit(None).cast(pl.Int32).alias("ctx_resolved_up"),
+        pl.lit(None).cast(pl.Float64).alias("ctx_final_tr_ms"),
     ])
 
     combined = pl.concat([ctx_out, sig_out], how="diagonal_relaxed")
 
-    # Join all resolution sources
+    # Join resolution sources (ctx_* already on context rows from Approach A join)
     combined = (
-        combined
-        .join(ctx_resolution, on="market_slug", how="left")
-        .join(sig_resolution, on="market_slug", how="left")
+        combined.join(sig_resolution, on="market_slug", how="left")
         .join(trade_resolution, on="market_slug", how="left")
         .join(sig_reasons, on="market_slug", how="left")
     )

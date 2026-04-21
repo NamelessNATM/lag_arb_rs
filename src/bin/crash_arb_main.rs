@@ -27,10 +27,6 @@ struct Cli {
     #[arg(long, default_value_t = 1.0)]
     min_liquidity_usdc: f64,
 
-    /// Reject entry if touch ask exceeds this price.
-    #[arg(long, default_value_t = 0.60)]
-    max_fill_price: f64,
-
     /// Paper trading (default). Pass `--no-paper` for live prep (still requires CLOB impl).
     #[arg(
         long = "no-paper",
@@ -54,7 +50,6 @@ async fn main() -> Result<()> {
     println!("coin:  {}", coin);
     println!("size:  {} USDC", cli.size);
     println!("min_liquidity_usdc: {}", cli.min_liquidity_usdc);
-    println!("max_fill_price: {}", cli.max_fill_price);
     println!("paper: {}\n", cli.paper);
 
     if !cli.paper {
@@ -117,7 +112,6 @@ async fn main() -> Result<()> {
     let cfg = CrashArbConfig {
         position_size_usdc: cli.size,
         min_fill_usdc: cli.min_liquidity_usdc,
-        max_fill_price: cli.max_fill_price,
     };
 
     let mut strategy = CrashArbStrategy::new(
