@@ -287,6 +287,36 @@ fn normalize_json_field(value: Value) -> Option<Vec<Value>> {
     }
 }
 
+fn json_value_as_f64(v: &Value) -> Option<f64> {
+    match v {
+        Value::Number(n) => n.as_f64(),
+        Value::String(s) => s.parse().ok(),
+        _ => None,
+    }
+}
+
+/// When Gamma reports the market as closed and `outcomePrices` show a settled binary Up/Down result,
+/// returns `"Up"` or `"Down"`. Otherwise `None` (still trading, ambiguous prices, or missing fields).
+pub fn try_resolved_up_down(market: &GammaMarket) -> Option<&'static str> {
+    if market.get("closed").and_then(|v| v.as_bool()) != Some(true) {
+        return None;
+    }
+    let prices_field = market.get("outcomePrices")?.clone();
+    let arr = normalize_json_field(prices_field)?;
+    if arr.len() < 2 {
+        return None;
+    }
+    let first = json_value_as_f64(arr.get(0)?)?;
+    let second = json_value_as_f64(arr.get(1)?)?;
+    if first >= 0.999 && second < 0.01 {
+        return Some("Up");
+    }
+    if second >= 0.999 && first < 0.01 {
+        return Some("Down");
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -351,6 +381,36 @@ mod tests {
         let ids = GammaClient::parse_token_ids(&market).expect("parse");
         assert_eq!(ids.get("up").unwrap(), "111");
         assert_eq!(ids.get("down").unwrap(), "222");
+    }
+
+    #[test]
+    fn try_resolved_up_down_from_stringified_outcome_prices() {
+        let market = json!({
+            "closed": true,
+            "outcomePrices": "[\"1\",\"0\"]"
+        });
+        assert_eq!(try_resolved_up_down(&market), Some("Up"));
+
+        let market_down = json!({
+            "closed": true,
+            "outcomePrices": "[\"0\",\"1\"]"
+        });
+        assert_eq!(try_resolved_up_down(&market_down), Some("Down"));
+    }
+
+    #[test]
+    fn try_resolved_up_down_unresolved_or_open() {
+        let open = json!({
+            "closed": false,
+            "outcomePrices": "[\"1\",\"0\"]"
+        });
+        assert_eq!(try_resolved_up_down(&open), None);
+
+        let ambiguous = json!({
+            "closed": true,
+            "outcomePrices": "[\"0.5\",\"0.5\"]"
+        });
+        assert_eq!(try_resolved_up_down(&ambiguous), None);
     }
 }
 

@@ -14,7 +14,7 @@ pub mod pricing;
 pub mod ws;
 pub mod market_manager;
 
-pub use gamma::{GammaClient, GammaMarket};
+pub use gamma::{try_resolved_up_down, GammaClient, GammaMarket};
 pub use clob::{ClobClient, ClobError, OrderBookResponse, OrderResponse};
 pub use pricing::round_to_tick;
 pub use ws::{

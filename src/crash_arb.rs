@@ -1,25 +1,28 @@
 //! Paper crash-arb (Strategy 3): late-window entries on 5m Polymarket markets when YES vs NO
 //! **ask-side share liquidity** is imbalanced (`yes_liq / no_liq` below 0.10 or above 10.0) and the
 //! buy-side best ask is in `[0.05, 0.95]`. Entry uses that ratio; side (YES vs NO) follows BTC vs oracle strike.
+//! After side selection, **Route B** (`ROUTE_B_BANDS`) restricts which `(fill_price, side)` pairs may trade.
 //!
 //! ## Paper resolution
-//! When a position is flushed (market change or shutdown), `resolved` is inferred from the last
-//! observed YES best ask: `Up` if ask ≥ 0.95, `Down` if ask ≤ 0.05, otherwise `pending_manual`
-//! (P&L 0 until manually corrected). Oracle / Binance prices are not used for settlement.
+//! On flush, a row is written with `resolved = pending_gamma` and `pnl_usdc = 0`, then a
+//! background task polls Polymarket's Gamma API until the market is closed and `outcomePrices`
+//! settle; the CSV row is updated in place and session PnL is applied via the main loop.
 
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::fs::OpenOptions;
 use std::io::Write;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
 use fs2::FileExt;
 use chrono::Utc;
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, mpsc};
 
 use crate::binance::BinanceTick;
-use crate::polymarket::{ClobClient, MarketInfo, MarketManager, OrderbookSnapshot};
+use crate::polymarket::{
+    try_resolved_up_down, ClobClient, GammaClient, MarketInfo, MarketManager, OrderbookSnapshot,
+};
 use crate::sizing;
 use crate::tui::{RecentLogBuffer, SharedStatus, PositionView, SideBookView, StatusSnapshot};
 
@@ -27,13 +30,149 @@ const CSV_PATH: &str = "crash_trades.csv";
 const SIGNAL_CSV_PATH: &str = "crash_signals.csv";
 const CONTEXT_CSV_PATH: &str = "crash_context.csv";
 
-/// Cheap-fill band ceiling (inclusive): touch ask ≤ this trades if not in the skip valley.
-const FILL_LOW_MAX: f64 = 0.30;
-/// Exclusive bounds for the low-EV “valley” band: `(VALLEY_MIN_EXCLUSIVE, VALLEY_MAX_EXCLUSIVE)` skips.
-const VALLEY_MIN_EXCLUSIVE: f64 = FILL_LOW_MAX;
-const VALLEY_MAX_EXCLUSIVE: f64 = 0.50;
-/// Touch ask above this skips (exclusive): `FILL_HIGH_MAX` still trades.
-const FILL_HIGH_MAX: f64 = 0.70;
+/// Gamma resolution typically lags oracle finalization by 1–2 minutes.
+const GAMMA_INITIAL_DELAY_SEC: u64 = 120;
+/// Poll interval when Gamma has not yet reported a final binary outcome.
+const GAMMA_POLL_INTERVAL_SEC: u64 = 300;
+/// After [`GAMMA_INITIAL_DELAY_SEC`], at most this many polls (~3h total wait).
+const GAMMA_MAX_ATTEMPTS: u32 = 36;
+const GAMMA_BASE_URL: &str = "https://gamma-api.polymarket.com";
+
+/// Background gamma resolver → main strategy loop (single-threaded `select!`).
+#[derive(Debug)]
+pub enum ResolutionUpdate {
+    Settled {
+        timestamp_ms: u128,
+        market_slug: String,
+        resolved: String,
+        pnl_usdc: f64,
+        was_win: bool,
+    },
+    TimedOut {
+        timestamp_ms: u128,
+        market_slug: String,
+    },
+}
+
+async fn run_gamma_resolution_loop(
+    gamma: GammaClient,
+    tx: mpsc::UnboundedSender<ResolutionUpdate>,
+    csv_lock: Arc<Mutex<()>>,
+    timestamp_ms: u128,
+    market_slug: String,
+    side: OutcomeSide,
+    shares_bought: f64,
+    cost_usdc: f64,
+) {
+    tokio::time::sleep(Duration::from_secs(GAMMA_INITIAL_DELAY_SEC)).await;
+    for attempt in 0..GAMMA_MAX_ATTEMPTS {
+        match gamma.get_market_by_slug(&market_slug).await {
+            Ok(Some(ref m)) => {
+                if let Some(outcome) = try_resolved_up_down(m) {
+                    let won = (side == OutcomeSide::Yes && outcome == "Up")
+                        || (side == OutcomeSide::No && outcome == "Down");
+                    let pnl_usdc = if won {
+                        shares_bought - cost_usdc
+                    } else {
+                        -cost_usdc
+                    };
+                    let slug_for_err = market_slug.clone();
+                    let write_res = {
+                        let _g = csv_lock.lock().unwrap();
+                        CrashArbStrategy::rewrite_crash_trade_resolution_row(
+                            CSV_PATH,
+                            timestamp_ms,
+                            &market_slug,
+                            outcome,
+                            pnl_usdc,
+                        )
+                    };
+                    match write_res {
+                        Ok(()) => {
+                            let _ = tx.send(ResolutionUpdate::Settled {
+                                timestamp_ms,
+                                market_slug: market_slug.clone(),
+                                resolved: outcome.to_string(),
+                                pnl_usdc,
+                                was_win: won,
+                            });
+                            return;
+                        }
+                        Err(e) => {
+                            eprintln!("crash_arb: CSV rewrite for {slug_for_err}: {e:#}");
+                        }
+                    }
+                }
+            }
+            Ok(None) => {}
+            Err(e) => {
+                eprintln!(
+                    "crash_arb: Gamma GET for {} (attempt {}): {e:#}",
+                    market_slug,
+                    attempt + 1
+                );
+            }
+        }
+        tokio::time::sleep(Duration::from_secs(GAMMA_POLL_INTERVAL_SEC)).await;
+    }
+    let _ = tx.send(ResolutionUpdate::TimedOut {
+        timestamp_ms,
+        market_slug: market_slug.clone(),
+    });
+}
+
+/// Route B: per-band side allowlist — `(band_lo_inclusive, band_hi_exclusive, yes_allowed, no_allowed)`.
+/// `fill_price >= 0.60` does not fall in any row (ceiling); there is no entry above 0.60.
+const ROUTE_B_BANDS: &[(f64, f64, bool, bool)] = &[
+    (0.00, 0.20, true, true),    // both sides (cheap-fill tail)
+    (0.20, 0.30, false, true),   // NO-only
+    (0.30, 0.40, true, true),    // both sides
+    (0.40, 0.50, false, false),  // skip valley
+    (0.50, 0.60, true, false),   // YES-only
+];
+
+/// Returns `Some((csv_reason, tui_line))` when the trade must be skipped; `None` if Route B allows.
+fn route_b_skip(fill_price: f64, side: OutcomeSide) -> Option<(&'static str, String)> {
+    let band_match = ROUTE_B_BANDS
+        .iter()
+        .find(|(lo, hi, _, _)| fill_price >= *lo && fill_price < *hi);
+
+    match band_match {
+        None => {
+            if fill_price >= 0.60 {
+                Some((
+                    "route_b_ceiling",
+                    "Route B: price above ceiling (0.60)".to_string(),
+                ))
+            } else {
+                Some((
+                    "route_b_no_band",
+                    format!("Route B: no band for fill_price {:.4}", fill_price),
+                ))
+            }
+        }
+        Some((lo, hi, yes_ok, no_ok)) => {
+            let allowed = match side {
+                OutcomeSide::Yes => *yes_ok,
+                OutcomeSide::No => *no_ok,
+            };
+            if allowed {
+                None
+            } else if *lo == 0.40 && *hi == 0.50 && !*yes_ok && !*no_ok {
+                Some(("route_b_valley", "Route B: in valley (skip)".to_string()))
+            } else {
+                let band_label = format!("{:.2}-{:.2}", lo, hi);
+                let tui = format!(
+                    "Route B: skipping {} @ {:.4} (band {}, side not allowed)",
+                    side.as_str(),
+                    fill_price,
+                    band_label
+                );
+                Some(("route_b_band_side", tui))
+            }
+        }
+    }
+}
 
 /// Opens the CSV for append (creating if missing) and takes an exclusive advisory lock.
 /// Held for the lifetime of the returned `File` so only one `crash_arb` can run against these paths.
@@ -246,6 +385,14 @@ pub struct CrashArbStrategy {
     pending: Option<PendingTrade>,
     log_buffer: RecentLogBuffer,
 
+    gamma: GammaClient,
+    resolution_tx: mpsc::UnboundedSender<ResolutionUpdate>,
+    resolution_rx: mpsc::UnboundedReceiver<ResolutionUpdate>,
+    /// Serializes append and in-place rewrites of `crash_trades.csv`.
+    csv_trades_lock: Arc<Mutex<()>>,
+    /// `(timestamp_ms, market_slug)` for rows with an in-flight Gamma poll (flush or recovery).
+    gamma_inflight: HashSet<(u128, String)>,
+
     pub opportunities_seen: u64,
     pub trades_taken: u64,
     pub wins: u64,
@@ -273,6 +420,10 @@ impl CrashArbStrategy {
         let _csv_lock_trades = lock_crash_csv_append(CSV_PATH)?;
         let _csv_lock_signals = lock_crash_csv_append(SIGNAL_CSV_PATH)?;
         let _csv_lock_context = lock_crash_csv_append(CONTEXT_CSV_PATH)?;
+
+        let gamma = GammaClient::new(Some(GAMMA_BASE_URL.to_string()), None)?;
+        let (resolution_tx, resolution_rx) = mpsc::unbounded_channel();
+        let csv_trades_lock = Arc::new(Mutex::new(()));
 
         let book_rx = market_manager.subscribe_books();
         let market_change_rx = market_manager.subscribe_market_changes();
@@ -318,6 +469,11 @@ impl CrashArbStrategy {
             down_book: SideBookView::default(),
             pending: None,
             log_buffer: RecentLogBuffer::new(25),
+            gamma,
+            resolution_tx,
+            resolution_rx,
+            csv_trades_lock,
+            gamma_inflight: HashSet::new(),
             opportunities_seen: 0,
             trades_taken: 0,
             wins: 0,
@@ -339,6 +495,158 @@ impl CrashArbStrategy {
             file.flush()?;
         }
         Ok(file)
+    }
+
+    fn rewrite_crash_trade_resolution_row(
+        path: &str,
+        timestamp_ms: u128,
+        market_slug: &str,
+        new_resolved: &str,
+        new_pnl: f64,
+    ) -> Result<()> {
+        let s = std::fs::read_to_string(path)
+            .with_context(|| format!("read {path} for gamma resolution rewrite"))?;
+        let mut out_lines: Vec<String> = Vec::new();
+        let mut found = false;
+        for line in s.lines() {
+            if line.is_empty() {
+                continue;
+            }
+            if line.starts_with("timestamp_ms,") {
+                out_lines.push(line.to_string());
+                continue;
+            }
+            let fields: Vec<&str> = line.split(',').collect();
+            if fields.len() >= 11 {
+                if let Ok(ts) = fields[0].parse::<u128>() {
+                    if ts == timestamp_ms && fields[1] == market_slug {
+                        let prefix = fields[0..9].join(",");
+                        out_lines.push(format!("{},{},{}", prefix, new_resolved, new_pnl));
+                        found = true;
+                        continue;
+                    }
+                }
+            }
+            out_lines.push(line.to_string());
+        }
+        if !found {
+            anyhow::bail!("no crash_trades row for timestamp_ms={timestamp_ms} market_slug={market_slug}");
+        }
+        std::fs::write(path, out_lines.join("\n") + "\n")
+            .with_context(|| format!("write {path} after gamma resolution"))?;
+        Ok(())
+    }
+
+    fn spawn_gamma_resolution_task(
+        &self,
+        timestamp_ms: u128,
+        market_slug: String,
+        side: OutcomeSide,
+        shares_bought: f64,
+        cost_usdc: f64,
+    ) {
+        let gamma = self.gamma.clone();
+        let tx = self.resolution_tx.clone();
+        let csv_lock = Arc::clone(&self.csv_trades_lock);
+        tokio::spawn(async move {
+            run_gamma_resolution_loop(
+                gamma,
+                tx,
+                csv_lock,
+                timestamp_ms,
+                market_slug,
+                side,
+                shares_bought,
+                cost_usdc,
+            )
+            .await;
+        });
+    }
+
+    fn apply_resolution_update(&mut self, msg: ResolutionUpdate) {
+        match msg {
+            ResolutionUpdate::Settled {
+                timestamp_ms,
+                market_slug,
+                resolved,
+                pnl_usdc,
+                was_win,
+            } => {
+                self.gamma_inflight
+                    .remove(&(timestamp_ms, market_slug.clone()));
+                if was_win {
+                    self.wins += 1;
+                } else {
+                    self.losses += 1;
+                }
+                self.total_pnl_usdc += pnl_usdc;
+                self.push_event(format!(
+                    "Gamma resolution for {}: {}  pnl={:+.2}",
+                    market_slug, resolved, pnl_usdc
+                ));
+            }
+            ResolutionUpdate::TimedOut {
+                timestamp_ms,
+                market_slug,
+            } => {
+                self.gamma_inflight
+                    .remove(&(timestamp_ms, market_slug.clone()));
+                self.push_event(format!(
+                    "Gamma resolution timeout for {} after ~3h — row still pending_gamma in CSV",
+                    market_slug
+                ));
+            }
+        }
+    }
+
+    /// Re-spawn Gamma polls for rows left `pending_gamma` after a restart.
+    fn recover_pending_gamma_resolutions(&mut self) {
+        let data = match std::fs::read_to_string(CSV_PATH) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("crash_arb: could not read {CSV_PATH} for gamma recovery: {e}");
+                return;
+            }
+        };
+        for line in data.lines() {
+            if line.is_empty() || line.starts_with("timestamp_ms,") {
+                continue;
+            }
+            let fields: Vec<&str> = line.split(',').collect();
+            if fields.len() < 11 {
+                continue;
+            }
+            if fields[9] != "pending_gamma" {
+                continue;
+            }
+            let Ok(timestamp_ms) = fields[0].parse::<u128>() else {
+                continue;
+            };
+            let market_slug = fields[1].to_string();
+            let key = (timestamp_ms, market_slug.clone());
+            if self.gamma_inflight.contains(&key) {
+                continue;
+            }
+            let side = match fields[8] {
+                "yes" => OutcomeSide::Yes,
+                "no" => OutcomeSide::No,
+                _ => continue,
+            };
+            let Ok(shares_bought) = fields[5].parse::<f64>() else {
+                continue;
+            };
+            let Ok(cost_usdc) = fields[6].parse::<f64>() else {
+                continue;
+            };
+            self.gamma_inflight.insert(key);
+            self.spawn_gamma_resolution_task(
+                timestamp_ms,
+                market_slug,
+                side,
+                shares_bought,
+                cost_usdc,
+            );
+        }
     }
 
     pub fn session_stats(&self) -> SessionStats {
@@ -491,7 +799,8 @@ impl CrashArbStrategy {
 
         // fill_price semantics (research-only):
         // - traded / partial_fill: actual entry fill price
-        // - invalid_price_state / above_max_fill / skip_valley_low: rejected touch ask (fill gates)
+        // - invalid_price_state / route_b_ceiling / route_b_valley / route_b_band_side / route_b_no_band:
+        //   rejected touch ask (Route B / fill gates)
         // - all other reasons: 0.0
         let _ = (reason, fill_price); // reason is logged; keep comment tightly coupled.
 
@@ -727,6 +1036,7 @@ impl CrashArbStrategy {
     /// Run until Ctrl+C; flushes any pending trade before return.
     pub async fn run(&mut self) -> Result<()> {
         self.sync_status().await;
+        self.recover_pending_gamma_resolutions();
         loop {
             // `biased`: when several branches are ready, poll in source order (not random).
             // Prefer `book_rx` before Binance so we do not drop order book snapshots via
@@ -737,6 +1047,12 @@ impl CrashArbStrategy {
                 _ = tokio::signal::ctrl_c() => {
                     self.flush_pending_shutdown().await?;
                     return Ok(());
+                }
+                msg = self.resolution_rx.recv() => {
+                    if let Some(update) = msg {
+                        self.apply_resolution_update(update);
+                        self.sync_status().await;
+                    }
                 }
                 recv = self.book_rx.recv() => {
                     match recv {
@@ -1116,7 +1432,7 @@ impl CrashArbStrategy {
             return Ok(());
         }
 
-        if fill_price > FILL_HIGH_MAX {
+        if let Some((csv_reason, tui)) = route_b_skip(fill_price, side) {
             self.write_signal_and_context(
                 &ts,
                 &market.slug,
@@ -1125,31 +1441,10 @@ impl CrashArbStrategy {
                 liq,
                 liq_ratio,
                 side.as_str(),
-                "above_max_fill",
+                csv_reason,
                 0.0,
             );
-            self.push_event(format!(
-                "Skipped: above max fill — ask {:.4} > {:.4}.",
-                fill_price, FILL_HIGH_MAX
-            ));
-            return Ok(());
-        }
-        if fill_price > VALLEY_MIN_EXCLUSIVE && fill_price < VALLEY_MAX_EXCLUSIVE {
-            self.write_signal_and_context(
-                &ts,
-                &market.slug,
-                tr_ms,
-                fill_price,
-                liq,
-                liq_ratio,
-                side.as_str(),
-                "skip_valley_low",
-                0.0,
-            );
-            self.push_event(format!(
-                "Skipped: valley band — ask {:.4} in ({:.2}, {:.2}) (skip_valley_low).",
-                fill_price, VALLEY_MIN_EXCLUSIVE, VALLEY_MAX_EXCLUSIVE
-            ));
+            self.push_event(tui);
             return Ok(());
         }
 
@@ -1316,79 +1611,54 @@ impl CrashArbStrategy {
         };
 
         let slug_for_msg = pending.market_slug.clone();
-        let resolved: &'static str = if self.last_yes_ask >= 0.95 {
-            "Up"
-        } else if self.last_yes_ask <= 0.05 {
-            "Down"
-        } else {
-            "pending_manual"
-        };
+        let resolved = "pending_gamma";
+        let pnl_usdc = 0.0;
 
-        let won = match resolved {
-            "Up" => pending.side == OutcomeSide::Yes,
-            "Down" => pending.side == OutcomeSide::No,
-            _ => false,
-        };
-
-        let pnl_usdc = match resolved {
-            "pending_manual" => 0.0,
-            _ => {
-                if won {
-                    pending.shares_bought - pending.cost_usdc
-                } else {
-                    -pending.cost_usdc
-                }
+        let inflight_key = (pending.timestamp_ms, pending.market_slug.clone());
+        let path = CSV_PATH;
+        {
+            let _lock = self.csv_trades_lock.lock().unwrap();
+            let mut file = Self::open_crash_trades_csv_append(path).map_err(|e| {
+                eprintln!("crash_arb: failed to open {path} for trade flush: {e}");
+                e
+            })?;
+            if let Err(e) = writeln!(
+                &mut file,
+                "{},{},{},{:.8},{:.8},{:.8},{:.8},{:.8},{},{},{}",
+                pending.timestamp_ms,
+                pending.market_slug,
+                pending.time_remaining_ms,
+                pending.fill_price,
+                pending.fill_liquidity,
+                pending.shares_bought,
+                pending.cost_usdc,
+                pending.liq_ratio_at_entry,
+                pending.side.as_str(),
+                resolved,
+                pnl_usdc
+            ) {
+                eprintln!("crash_arb: failed to write trade row to {path}: {e}");
+                return Err(e.into());
             }
-        };
-
-        if resolved != "pending_manual" {
-            if won {
-                self.wins += 1;
-            } else {
-                self.losses += 1;
+            if let Err(e) = file.flush() {
+                eprintln!("crash_arb: failed to flush {path}: {e}");
+                return Err(e.into());
             }
-            self.total_pnl_usdc += pnl_usdc;
         }
 
-        let path = CSV_PATH;
-        let mut file = Self::open_crash_trades_csv_append(path).map_err(|e| {
-            eprintln!("crash_arb: failed to open {path} for trade flush: {e}");
-            e
-        })?;
-        if let Err(e) = writeln!(
-            &mut file,
-            "{},{},{},{:.8},{:.8},{:.8},{:.8},{:.8},{},{},{}",
+        self.gamma_inflight.insert(inflight_key);
+        self.spawn_gamma_resolution_task(
             pending.timestamp_ms,
-            pending.market_slug,
-            pending.time_remaining_ms,
-            pending.fill_price,
-            pending.fill_liquidity,
+            pending.market_slug.clone(),
+            pending.side,
             pending.shares_bought,
             pending.cost_usdc,
-            pending.liq_ratio_at_entry,
-            pending.side.as_str(),
-            resolved,
-            pnl_usdc
-        ) {
-            eprintln!("crash_arb: failed to write trade row to {path}: {e}");
-            return Err(e.into());
-        }
-        if let Err(e) = file.flush() {
-            eprintln!("crash_arb: failed to flush {path}: {e}");
-            return Err(e.into());
-        }
+        );
 
-        if resolved == "pending_manual" {
-            self.push_event(format!(
-                "Closed {} (paper): last YES ask {:.4} — unresolved (CSV pending_manual, pnl 0).",
-                slug_for_msg, self.last_yes_ask
-            ));
-        } else {
-            self.push_event(format!(
-                "Closed {} (paper): resolved {} P&L {:.4} USDC (session total {:.4} USDC).",
-                slug_for_msg, resolved, pnl_usdc, self.total_pnl_usdc
-            ));
-        }
+        self.push_event(format!(
+            "Closed {} (paper): booked pending_gamma (last YES ask {:.4}); Gamma will settle PnL.",
+            slug_for_msg, self.last_yes_ask
+        ));
 
         self.sync_status().await;
         Ok(())
