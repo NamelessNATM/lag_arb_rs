@@ -8,6 +8,8 @@ use serde_json::Value;
 use tokio::sync::{broadcast, RwLock, Mutex};
 use tokio_tungstenite::{connect_async, tungstenite::Message};
 
+use crate::logging::orderbook_capture::{spawn_orderbook_capture, OrderbookCaptureConfig, OrderbookCaptureTx};
+
 /// Default WebSocket endpoint for Polymarket CLOB market data.
 pub const WSS_MARKET_URL: &str = "wss://ws-subscriptions-clob.polymarket.com/ws/market";
 
@@ -273,6 +275,8 @@ pub struct MarketWebSocket {
     pub orderbooks: Arc<RwLock<HashMap<String, OrderbookSnapshot>>>,
     /// Broadcast channel for streaming snapshots to strategies.
     pub book_tx: broadcast::Sender<OrderbookSnapshot>,
+    /// Optional lossy raw event capture stream (Phase 5).
+    capture_tx: Option<OrderbookCaptureTx>,
 }
 
 impl MarketWebSocket {
@@ -289,10 +293,33 @@ impl MarketWebSocket {
     /// });
     /// ```
     pub fn new(url: Option<String>, book_tx: broadcast::Sender<OrderbookSnapshot>) -> Self {
+        Self::new_with_books(url, book_tx, Arc::new(RwLock::new(HashMap::new())))
+    }
+
+    /// Same as [`Self::new`], but shares `orderbooks` with [`crate::polymarket::MarketManager`]
+    /// so strategies can read the latest ladder without awaiting WS internals.
+    pub fn new_with_books(
+        url: Option<String>,
+        book_tx: broadcast::Sender<OrderbookSnapshot>,
+        orderbooks: Arc<RwLock<HashMap<String, OrderbookSnapshot>>>,
+    ) -> Self {
+        let capture_tx = match std::env::var("ORDERBOOK_CAPTURE").ok().as_deref() {
+            Some("1") | Some("true") | Some("TRUE") => {
+                let mut cfg = OrderbookCaptureConfig::default();
+                cfg.base_dir = std::env::var("ORDERBOOK_CAPTURE_DIR")
+                    .ok()
+                    .map(std::path::PathBuf::from)
+                    .unwrap_or_else(|| std::path::PathBuf::from("state"));
+                Some(spawn_orderbook_capture(cfg))
+            }
+            _ => None,
+        };
+
         Self {
             url: url.unwrap_or_else(|| WSS_MARKET_URL.to_string()),
-            orderbooks: Arc::new(RwLock::new(HashMap::new())),
+            orderbooks,
             book_tx,
+            capture_tx,
         }
     }
 
@@ -416,13 +443,24 @@ impl MarketWebSocket {
             Err(_) => return,
         };
 
+        let received_at_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_else(|_| Duration::from_secs(0))
+            .as_millis() as u64;
+
         match parsed {
             Value::Array(items) => {
                 for item in items {
+                    if let Some(ref cap) = self.capture_tx {
+                        cap.try_capture_value(&item, received_at_ms);
+                    }
                     self.handle_single_message(item, subscribed).await;
                 }
             }
             obj @ Value::Object(_) => {
+                if let Some(ref cap) = self.capture_tx {
+                    cap.try_capture_value(&obj, received_at_ms);
+                }
                 self.handle_single_message(obj, subscribed).await;
             }
             _ => {}

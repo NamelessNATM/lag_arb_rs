@@ -1,4 +1,4 @@
-//! Resolution research: Binance spot, Polymarket CLOB books, RTDS oracle, opening-window strike.
+//! Resolution research: Binance spot, Polymarket CLOB books, opening-window strike.
 //!
 //! Writes `resolution_research.csv` for the last 3 minutes of each window. Rows are buffered in
 //! memory until a market switch or shutdown; then `resolved_correctly` is computed once and all
@@ -17,7 +17,6 @@ use serde::Deserialize;
 use tokio::sync::{broadcast, watch};
 use tokio_tungstenite::{connect_async, tungstenite::Message};
 
-use lag_arb_rs::oracle::OracleClient;
 use lag_arb_rs::polymarket::{
     GammaClient, MarketDuration, MarketInfo, MarketManager, OrderbookSnapshot,
 };
@@ -155,8 +154,6 @@ struct CsvRow {
     time_remaining_ms: i64,
     strike_price: f64,
     binance_price: f64,
-    oracle_price: f64,
-    oracle_gap: f64,
     binance_vs_strike: f64,
     yes_mid: f64,
     no_mid: f64,
@@ -185,7 +182,7 @@ impl CsvState {
         if !exists {
             writeln!(
                 file,
-                "timestamp_ms,market_slug,time_remaining_ms,strike_price,binance_price,oracle_price,oracle_gap,binance_vs_strike,yes_mid,no_mid,yes_ask,no_ask,yes_bid,no_bid,spread_yes,spread_no,yes_ask_liquidity,no_ask_liquidity,fair_value_yes,dislocation,resolved_correctly"
+                "timestamp_ms,market_slug,time_remaining_ms,strike_price,binance_price,binance_vs_strike,yes_mid,no_mid,yes_ask,no_ask,yes_bid,no_bid,spread_yes,spread_no,yes_ask_liquidity,no_ask_liquidity,fair_value_yes,dislocation,resolved_correctly"
             )?;
             file.flush()?;
         }
@@ -202,14 +199,12 @@ impl CsvState {
     fn write_resolved_row(&mut self, row: &CsvRow, resolved_correctly: bool) -> Result<()> {
         writeln!(
             self.file,
-            "{},{},{},{:.8},{:.8},{:.8},{:.8},{:.8},{:.8},{:.8},{:.8},{:.8},{:.8},{:.8},{:.8},{:.8},{:.8},{:.8},{:.8},{:.8},{}",
+            "{},{},{},{:.8},{:.8},{:.8},{:.8},{:.8},{:.8},{:.8},{:.8},{:.8},{:.8},{:.8},{:.8},{:.8},{:.8},{:.8},{}",
             row.timestamp_ms,
             row.market_slug,
             row.time_remaining_ms,
             row.strike_price,
             row.binance_price,
-            row.oracle_price,
-            row.oracle_gap,
             row.binance_vs_strike,
             row.yes_mid,
             row.no_mid,
@@ -288,11 +283,6 @@ async fn main() -> Result<()> {
         binance_price_feed(&coin_bin, binance_tx).await;
     });
 
-    let (oracle_client, mut oracle_rx) = OracleClient::new(&coin);
-    tokio::spawn(async move {
-        oracle_client.run().await;
-    });
-
     let gamma = GammaClient::new_default()?;
     let mut manager = MarketManager::new(
         coin.clone(),
@@ -317,13 +307,10 @@ async fn main() -> Result<()> {
 
     let mut rows_collected: u64 = 0;
     let mut last_dislocation: Option<f64> = None;
-    let mut last_oracle_price: f64 = 0.0;
-    #[allow(unused_assignments)]
-    let mut last_oracle_gap: Option<f64> = None;
     let mut last_binance_price: f64 = 0.0;
     let mut last_time_remaining_ms: Option<i64> = None;
     let mut last_yes_mid_obs: f64 = 0.0;
-    // First oracle price while time_remaining_ms is in 280_000..=300_000; reset on market_change.
+    // First Binance price while time_remaining_ms is in 280_000..=300_000; reset on market_change.
     let mut strike_price: Option<f64> = None;
     // Strike used when flushing pending CSV rows for the active market.
     let mut last_row_strike: Option<f64> = None;
@@ -354,33 +341,9 @@ async fn main() -> Result<()> {
                 } else {
                     "N/A".to_string()
                 };
-                let op = if last_oracle_price > 0.0 {
-                    format!("{:.4}", last_oracle_price)
-                } else {
-                    "N/A".to_string()
-                };
                 println!(
-                    "[summary] time_remaining_ms={tr} | dislocation={dis} | binance_price={bp} | oracle_price={op} | rows={rows_collected}"
+                    "[summary] time_remaining_ms={tr} | dislocation={dis} | binance_price={bp} | rows={rows_collected}"
                 );
-            }
-
-            op = oracle_rx.recv() => {
-                match op {
-                    Ok(p) if p > 0.0 => {
-                        last_oracle_price = p;
-                        if strike_price.is_none() {
-                            if let Some(m) = manager.current_market().await {
-                                let tr = time_remaining_ms(&m);
-                                if (280_000..=300_000).contains(&tr) {
-                                    strike_price = Some(p);
-                                }
-                            }
-                        }
-                    }
-                    Ok(_) => {}
-                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
-                    Err(broadcast::error::RecvError::Closed) => break,
-                }
             }
 
             mc = market_change_rx.recv() => {
@@ -430,20 +393,18 @@ async fn main() -> Result<()> {
                 last_time_remaining_ms = Some(tr_ms);
 
                 let binance_price = *binance_rx.borrow();
-                let oracle_price = last_oracle_price;
                 last_binance_price = binance_price;
-                last_oracle_gap = if binance_price > 0.0 && oracle_price > 0.0 {
-                    Some(binance_price - oracle_price)
-                } else {
-                    None
-                };
 
                 if tr_ms > 180_000 || tr_ms < 0 {
                     continue;
                 }
 
-                if binance_price <= 0.0 || oracle_price <= 0.0 {
+                if binance_price <= 0.0 {
                     continue;
+                }
+
+                if strike_price.is_none() && (280_000..=300_000).contains(&tr_ms) {
+                    strike_price = Some(binance_price);
                 }
 
                 let Some(strike) = strike_price else {
@@ -466,7 +427,6 @@ async fn main() -> Result<()> {
 
                 let fair_value_yes = if binance_price >= strike { 1.0 } else { 0.0 };
                 let dislocation = fair_value_yes - yes_mid;
-                let oracle_gap = last_oracle_gap.unwrap_or_else(|| binance_price - oracle_price);
                 let binance_vs_strike = binance_price - strike;
 
                 last_dislocation = Some(dislocation);
@@ -478,8 +438,6 @@ async fn main() -> Result<()> {
                     time_remaining_ms: tr_ms,
                     strike_price: strike,
                     binance_price,
-                    oracle_price,
-                    oracle_gap,
                     binance_vs_strike,
                     yes_mid,
                     no_mid,

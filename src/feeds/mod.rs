@@ -1,0 +1,12 @@
+//! Phase 0 facade: data feeds (Binance, oracle, Polymarket books).
+
+pub use crate::binance;
+pub use crate::polymarket::ws as polymarket_ws;
+pub use crate::polymarket::market_manager as polymarket_market_manager;
+
+pub mod binance_spot;
+pub use binance_spot::ClosedKline;
+pub mod polymarket_book;
+
+pub use polymarket_book::{BestAskFeed, BestAskSnapshot};
+

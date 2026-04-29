@@ -35,7 +35,7 @@ impl BinanceClient {
     /// Create a new BinanceClient for the given coin (e.g. "ETH", "BTC").
     /// Returns the client and a broadcast receiver for `BinanceTick` events.
     pub fn new(coin: &str) -> (Self, broadcast::Receiver<BinanceTick>) {
-        let symbol = symbol_to_stream(coin);
+        let symbol = coin_to_stream_symbol(coin);
         let (tick_tx, rx) = broadcast::channel(128);
         let client = Self {
             symbol,
@@ -136,7 +136,8 @@ impl BinanceClient {
     }
 }
 
-fn symbol_to_stream(coin: &str) -> String {
+/// Map a coin symbol (e.g. `"BTC"`) to Binance Spot stream symbol (e.g. `"btcusdt"`).
+pub fn coin_to_stream_symbol(coin: &str) -> String {
     match coin.to_uppercase().as_str() {
         "BTC" => "btcusdt".to_string(),
         "ETH" => "ethusdt".to_string(),
@@ -175,6 +176,7 @@ mod tests {
     /// WebSocket connection to Binance and wait for the first tick.
     /// Mark or run it explicitly if you do not want network in CI.
     #[tokio::test]
+    #[ignore]
     async fn receives_real_binance_tick() {
         let (mut client, mut rx) = BinanceClient::new("ETH");
 

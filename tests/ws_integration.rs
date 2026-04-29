@@ -7,6 +7,7 @@ use tokio::sync::broadcast;
 /// - subscribes the Polymarket WS client to that token
 /// - asserts that a snapshot with a sensible mid price arrives within 10s
 #[tokio::test]
+#[ignore]
 async fn polymarket_ws_receives_live_orderbook_snapshot() {
     // Discover current ETH 15m market and token IDs
     let gamma = GammaClient::new_default().expect("failed to construct GammaClient");

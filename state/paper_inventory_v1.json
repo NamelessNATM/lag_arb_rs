@@ -1,0 +1,13 @@
+{
+  "version": 2,
+  "v1": {
+    "free_pusd": 147.1275000000001,
+    "locked_pusd": 0.0,
+    "winning_value_pending_redemption_pusd": 0.0,
+    "realized_pnl_pusd": 47.127499999999976,
+    "held_lots": [],
+    "buy_counts": {},
+    "pending_redemptions": [],
+    "pending_binance_resolution": []
+  }
+}

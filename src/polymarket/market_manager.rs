@@ -6,9 +6,10 @@ use std::sync::{
 use std::time::Duration;
 
 use anyhow::{anyhow, Result};
-use chrono::{DateTime, FixedOffset, Utc};
+use chrono::{DateTime, Utc};
 use serde_json::Value;
 use tokio::sync::broadcast;
+use tokio::sync::RwLock;
 use tokio::task::JoinHandle;
 
 use super::{GammaClient, GammaMarket, MarketWebSocket, OrderbookSnapshot};
@@ -265,6 +266,9 @@ pub struct MarketManager {
     /// Broadcast channel for market changes `(old_slug, new_slug)`.
     pub market_change_tx: broadcast::Sender<(String, String)>,
 
+    /// Latest books keyed by asset id (shared with [`MarketWebSocket`]); read via [`Self::current_orderbook`] using [`RwLock::try_read`] only.
+    orderbooks: Arc<RwLock<HashMap<String, OrderbookSnapshot>>>,
+
     poller_handle: Option<JoinHandle<()>>,
 }
 
@@ -283,6 +287,7 @@ impl MarketManager {
     ) -> Self {
         let (book_tx, _book_rx) = broadcast::channel(256);
         let (market_change_tx, _mc_rx) = broadcast::channel(16);
+        let orderbooks = Arc::new(RwLock::new(HashMap::new()));
 
         Self {
             coin: coin.to_uppercase(),
@@ -295,8 +300,19 @@ impl MarketManager {
             current_market: Arc::new(tokio::sync::RwLock::new(None)),
             book_tx,
             market_change_tx,
+            orderbooks,
             poller_handle: None,
         }
+    }
+
+    /// Latest merged order book for `asset_id`, if available.
+    ///
+    /// Uses [`RwLock::try_read`] only: **never** waits on the WS writer task. If the lock is
+    /// contended (reconnect / burst traffic), returns `None` and callers must fall back to
+    /// top-of-book execution ([`crate::feeds::polymarket_book::BestAskSnapshot`]).
+    pub fn current_orderbook(&self, asset_id: &str) -> Option<OrderbookSnapshot> {
+        let guard = self.orderbooks.try_read().ok()?;
+        guard.get(asset_id).cloned()
     }
 
     /// Same as [`Self::new`] with [`MarketDuration::FiveMin`].
@@ -315,6 +331,11 @@ impl MarketManager {
             auto_switch_market,
             prefer_upcoming_5m,
         )
+    }
+
+    /// Clone of the Gamma HTTP client used for discovery (Gamma confirmation polls).
+    pub fn gamma_client(&self) -> GammaClient {
+        self.gamma.clone()
     }
 
     /// Subscribe to orderbook snapshots.
@@ -350,6 +371,7 @@ impl MarketManager {
         let market_change_tx = self.market_change_tx.clone();
         let auto_switch = self.auto_switch_market;
         let prefer_upcoming_5m = self.prefer_upcoming_5m;
+        let orderbooks = self.orderbooks.clone();
 
         let handle = tokio::spawn(async move {
             let manager = PollerContext {
@@ -363,6 +385,7 @@ impl MarketManager {
                 market_change_tx,
                 auto_switch,
                 prefer_upcoming_5m,
+                orderbooks,
             };
             manager.run().await;
         });
@@ -391,6 +414,7 @@ struct PollerContext {
     market_change_tx: broadcast::Sender<(String, String)>,
     auto_switch: bool,
     prefer_upcoming_5m: bool,
+    orderbooks: Arc<RwLock<HashMap<String, OrderbookSnapshot>>>,
 }
 
 async fn discover_gamma_as_market_info(
@@ -471,7 +495,7 @@ impl PollerContext {
         if let Some(ref m) = current_market_opt {
             let tokens = m.all_clob_token_ids();
             if !tokens.is_empty() {
-                let ws = MarketWebSocket::new(None, self.book_tx.clone());
+                let ws = MarketWebSocket::new_with_books(None, self.book_tx.clone(), self.orderbooks.clone());
                 eprintln!(
                     "MarketManager[{}]: starting WebSocket for initial market {} with tokens {:?} (up={:?} down={:?})",
                     self.coin,
@@ -548,7 +572,7 @@ impl PollerContext {
 
             let tokens = new_market.all_clob_token_ids();
             if !tokens.is_empty() {
-                let ws = MarketWebSocket::new(None, self.book_tx.clone());
+                let ws = MarketWebSocket::new_with_books(None, self.book_tx.clone(), self.orderbooks.clone());
                 eprintln!(
                     "MarketManager[{}]: switching to new market {} with tokens {:?} (up={:?} down={:?})",
                     self.coin,

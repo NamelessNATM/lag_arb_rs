@@ -1,0 +1,139 @@
+## Unreleased
+
+### Strategy gating
+
+- **Edge floor (re-enabled)**: Restored enforced edge gating in `eval_signal`: BUYs now require `(fair - best_ask) >= edge_floor` (CLI `--edge-floor`, default `0.01`). Added explicit `GateFail::EdgeTooSmall` for traceability in logs/TUI.
+- **Pace-aware dynamic edge**: Added spend-curve-aware minimum edge uplift to prevent exhausting per-market buy cap immediately after open. Required edge now scales as `edge_floor + pace_slope * max(0, cap_used - progress)` where `progress` is tradable-window elapsed fraction and `cap_used` is `buy_count / max_buys`.
+- **Pacing config**: Added env-configurable slope `PACE_EDGE_SLOPE` (default `0.06`, non-negative finite), wired through strategy runtime and Phase4 offline engine.
+- **Slot-based dynamic r (anti-burst)**: Added a per-slot “ahead-of-schedule” pressure that increases required edge when the bot tries to place multiple fills in the same time slice. For cap `N`, slot length is \(780/N\) seconds. If the next trade number exceeds the slot-allowed count, an `ahead_count` is computed and an effective `r` is raised as `r_eff = r_normal * (r_boost ^ ahead_count)`, automatically relaxing as the next slot begins (and resetting naturally on a new market).
+- **Dynamic r config**: Added `PACE_EDGE_R_NORMAL` (default `1.10`, ≥ 1.0) and `PACE_EDGE_R_BOOST` (default `1.20`, ≥ 1.0). These only affect edge gating when the bot is ahead of its per-slot spend schedule.
+- **Signal wiring**: Reordered `try_trade` to compute `buy_count` before signal eval so pace-aware gating uses current cap usage; aligned `sync_status` and `Phase4PaperEngine::on_tick` to the same edge/pacing inputs.
+- **Throttles / freshness**: Removed the **750 ms** post-trade cooldown in `try_trade` and removed the **2 s** spot/ask staleness gate (`SpotStale` / `AskStale`) from signal evaluation. Phase 5 / TUI `data_ok` now means “spot + favored best ask are present,” not “within 2 s.”
+- **Time-left (τ)**: Removed the upper bound that blocked trading early in the 15m window (previously `τ > 600s`); the bot still **does not trade in the final 120 seconds** before market end (`τ < 120s`).
+- **Drift sign**: Removed the restriction that rejected **negative drift** (`d < 0`) and only allowed buying on `d > 0`. The strategy now favors **Up** when `d > 0` and **Down** when `d < 0`, requiring finite `d` with `d ≠ 0` (no drift magnitude band).
+
+### Local reset
+
+- Cleared local Phase 5 / resolution CSV logs under `state/logs/*` and reset paper inventory state (`state/paper_inventory_v1.json`) to a clean `$100` starting balance; removed stale dedup state file `state/phase4_last_market.json`.
+
+### Execution sizing
+
+- Replaced fixed first/follow notional execution sizing (`$4.00` then `$2.50`) in `execute_buy()` with **formula-driven, fee-aware sizing** that solves required collateral for a target net share floor in one pass.
+- Added `required_collateral_for_target_net_shares()` in `src/sizing.rs` (crypto fee model, 4dp-safe rounding pad) so the bot computes spend directly from ask price instead of relying on post-hoc min-size failures.
+- Enforced a hard single-trade cap of **`7.0 pUSD`**; if required spend to clear min shares exceeds cap, the order is skipped with `MIN_SIZE_NOTIONAL_ABOVE_CAP`.
+- Paper-mode target net shares now uses `max(5.0, min_order_size_from_/book)` so strategy sizing is aligned with venue min-size metadata while preserving the 5-share floor.
+
+### Phase: Advanced Paper Trading Simulation Upgrade (partial)
+
+Shipped in this iteration:
+
+- **Crypto fee schedule** in `src/sizing.rs`: `feeRate=0.072`, `exponent=1` with pinned unit tests.
+- **Live/paper taker path**: IOC renamed to **FAK** (`post_fak_limit_buy`) — Polymarket v2 rejects plain IOC.
+- **Paper book walking**: `walk_book_for_fak_buy` in `src/polymarket/book_helpers.rs`; `MarketManager` shares WS order books via `current_orderbook` (**non-blocking** `try_read` only; contended lock falls back to top-of-book with WARN).
+- **Paper fills**: `InventoryTracker::commit_partial_fill`, VWAP + `levels_consumed` / slippage in Phase 5 order CSV.
+- **Settlement**: Binance **closed kline** (`k.x`) broadcast (`subscribe_closed_klines`), strategy resolves from official OHLC — removed cached `last_spot` resolution on market rotation.
+- **Startup backfill**: REST `GET /api/v3/klines` for stale held positions (`slug_ts < now - 900s`), **5 retries** with backoff → `RESOLUTION_PENDING` + WARN if still failing (_WS closed klines eventually reconcile).
+- **Tick / min-size gate (paper)**: per-`market_slug` cache from `CLOB /book` + tick endpoint; rejects `INVALID_ORDER_MIN_TICK_SIZE`, `INVALID_ORDER_MIN_SIZE`, `MISSING_CLOB_MIN_ORDER_SIZE`.
+- **Realized PnL (paper)**: `realized_pnl_pusd` in inventory, wired to `TradingStats.total_pnl_pusd`; winner redemption completes `value - basis`; loser lots dropped at resolve with loss booked.
+- **Persistence v2**: `paper_inventory` JSON `version: 2` with backward-compatible load for `version: 1` plus best-effort on-disk migration.
+
+Explicitly **still deferred** (unchanged): latency injection, network jitter/fault injection, queue-position modeling.
+
+### Phase 5 — Data logging (tick/order CSV + raw WS capture)
+
+- Added Phase 5 structured logging streams:
+  - Per-tick CSV (`state/logs/phase5/ticks_YYYY-MM-DD.csv`) with millisecond timestamps, `decision_tick_id`, raw spot inputs/ages, both Up/Down asks, inventory state, dynamic buy cap, and gate booleans.
+  - Per-order CSV (`state/logs/phase5/orders_YYYY-MM-DD.csv`) keyed by `decision_tick_id`, with explicit notional, expected vs actual fill fields, and submit→ack latency.
+- Added optional **best-effort**, **lossy** Polymarket market-data WebSocket capture to Parquet (zstd) behind `ORDERBOOK_CAPTURE=1`, writing batches to `state/orderbook_capture/YYYY-MM-DD/HH/*.parquet`.
+  - Safe-to-sync protocol: write `*.parquet.tmp`, fsync, then atomic rename to `*.parquet`.
+  - Under backpressure, capture drops events and emits a WARN summary of drops per 60s.
+
+### Phase 4 — Execution engine (inventory, scaled caps, de-dup, persistence)
+
+- Added paper `InventoryTracker` with free/locked tracking and kill-switch guard (`src/risk/inventory.rs`, `src/risk/mod.rs`).
+- Implemented explicit redemption lifecycle state machine to avoid false kill-switch triggers during settlement: `HELD → PENDING_REDEMPTION (3s timer) → REDEEMED` with pending winnings accounted in `available_for_kill_check`.
+- Added deterministic offline Phase 4 integration coverage (`tests/phase4_integration.rs`): multi-buy stacking, negative-drift Down-side buys, and the redemption-grace kill-switch regression.
+- Replaced fixed per-market buy cap with a capital-scaled cap that reserves the $4 first buy and scales with bankroll; safety factor defaults to `4.0` and is configurable via `PHASE4_SAFETY_FACTOR`.
+- Pinned order de-dup fingerprint rounding: best ask / fair to nearest cent; time-left bucket to nearest 30s (`src/strategy.rs`).
+- Added **full paper inventory persistence** across restarts (default `state/paper_inventory_v1.json`, override via `PAPER_INVENTORY_PATH`): balances, lots, buy counts, and pending redemption timers (`src/risk/inventory_persist.rs`, `src/risk/inventory.rs`, `src/strategy.rs`).
+  - Persistence uses atomic write (temp + rename) and force-flushes immediately on irreversible free-balance changes (spend/redemption), with a debounced flush for high-frequency mutations.
+  - Corrupt/unsupported schema is preserved by renaming to `.bak.<unix_ts>` and logging a WARN before starting fresh.
+  - Live-mode safety: refuse to start if `PAPER_INVENTORY_PATH` is set while live mode is requested.
+- Made Phase 4 anti-spam state persistence atomic as well (`state/phase4_last_market.json`).
+- Strategy hard-stops on fatal errors (kill switch) with a non-zero process exit (`src/main.rs`).
+- Added explicit taker-vs-maker BUY intent split:
+  - `OrderIntent::TakerBuy { price }` routes to a **FAK** limit buy (taker-at-ask model).
+  - `OrderIntent::MakerBuy { post_only }` remains the maker/post-only path.
+
+### Phase 3 — Core logic (BTC 15m fair price + gating)
+
+- Implemented BTC-only 15m fair-price model using \(P(Up|d,τ)=Φ((d+μτ)/(σ√τ))\) with calibrated params and `fair_price_down(d,τ)=1-fair_price_up(d,τ)` (no drift negation).
+- Strategy gates trades on:
+  - slug prefix `btc-updown-15m-*` only
+  - drift finite and non-zero; **sign** selects the favored side (Up when \(d>0\), Down when \(d<0\))
+  - time-left \(τ \ge 120\) seconds (no trades in the final two minutes; no upper \(τ\) cap)
+  - data freshness: spot age ≤ 2s and best-ask age ≤ 2s
+  - price ceiling: best ask ≤ 0.99
+  - edge floor: `(fair - best_ask) >= edge_floor` (CLI flag, default 0.01)
+- Added pinned Python/scipy numeric reference tests to lock both the formula and calibration against drift.
+
+### Phase 2 — Plumbing integration (Binance drift feed + shared live CLOB)
+
+- Binance: added a dual-stream 15m drift feed:
+  - Kline `15m` provides candle open + bucket id; trades provide low-latency last price; drift falls back to kline close if trades are stale.
+  - Implementation: `src/feeds/binance_spot.rs`
+  - Shared symbol mapping helper: `src/binance.rs` (`coin_to_stream_symbol`)
+- Polymarket: extracted the “live CLOB v2” client out of the latency harness into shared library code:
+  - New shared module: `src/polymarket/live_clob.rs` (L2 auth/derive key, place/cancel BUY, user fill WS helper)
+  - `src/bin/plumbing_test.rs` now uses `lag_arb_rs::polymarket::LiveClob` (no `#[path]` include)
+  - `src/bin/latency_test/main.rs` now uses shared `live_clob` symbols
+- Polymarket: wired BUY-only live execution through the Phase 0 execution choke point:
+  - `execute_intent()` now targets `LiveClob::post_limit_buy_with_opts()` and returns the REST `orderID` on success (`src/execution/order_intent.rs`).
+  - Removed the Rust `ClobClient::place_order` stub (metadata client remains read-only for tick size / neg-risk).
+  - `src/main.rs` constructs `LiveClob` (paper mode skips) and spawns the CLOB heartbeat task in live mode.
+- Polymarket: added transient-submit retries and typed error mapping:
+  - `ClobSubmitError` variants distinguish `Auth` vs `Rejected` vs `Transient` vs `Network` (`src/polymarket/live_clob.rs`).
+  - `post_limit_buy_with_opts()` retries transient failures (HTTP 429 / 5xx / send errors) with 100ms then 300ms backoff.
+- Polymarket: added a small strategy-facing orderbook helper:
+  - `src/polymarket/book_helpers.rs` (best ask + up/down side mapping)
+- Polymarket: added a normalized best-ask feed per side:
+  - `src/feeds/polymarket_book.rs` (`BestAskFeed` → `BestAskSnapshot`) emits best ask changes for Up/Down.
+- Tests:
+  - Pinned the v2 signed-order wire format in unit tests (e.g. `salt` JSON integer, `tokenId` decimal string) to prevent protocol drift.
+
+### Phase 0 — Paper trading safety rails
+
+- Added Phase 0 module boundary facades: `src/feeds`, `src/signals`, `src/execution`, `src/risk`, `src/logging` and a mapping doc (`docs/phase0-module-map.md`).
+- Introduced a **BUY-only** `OrderIntent` and a single execution choke point (`src/execution/order_intent.rs`); strategy BUYs route through it and strategy paths do not submit SELL orders.
+- Made env validation paper-vs-live aware via `Config::from_env_for_mode(paper: bool)` and documented required vars in `docs/env-secrets.md`.
+
+### Phase 1 — Code cleanup (remove legacy strategies & sell logic)
+
+- Removed the RTDS oracle module and all wiring (`src/oracle.rs`, `bootstrap::spawn_oracle`, oracle fields in the TUI).
+- Removed crash-arb from the codebase (deleted `src/crash_arb.rs` + `src/bin/crash_arb_main.rs`, and removed the `crash_arb` bin from `Cargo.toml`).
+- Replaced the legacy strategy state machine with a **BUY-only, hold-to-resolution scaffold** (no TP/SL/time-stop/exit/unwind logic).
+- Simplified CLI + config by removing sell-related flags/fields (e.g. `--time-stop`, `Config.time_stop_secs`).
+
+### Infrastructure (Polymarket CLOB v2)
+
+- Migrated Polymarket order submission to CLOB v2 (production cutover 2026-04-28 ~11:00 UTC):
+  - Updated EIP-712 signing to Exchange domain version `"2"` and the v2 typed-`Order` struct (removed `taker`/`expiration`; added `timestamp`/`metadata`/`builder`), and pointed signing at the v2 exchange contracts `0xE111180000d2663C0091e4f400237545B87B996B` (standard) and `0xe2222d279d744050d28e00520010520000310F59` (neg-risk) (`src/polymarket/signer.rs`, `src/polymarket/live_clob.rs`).
+  - Aligned raw REST `POST /order` payloads with v2 wire format:
+    - `postOnly` boolean is used for post-only orders (removed legacy `deferExec` usage).
+    - `tokenId` is serialized as a **decimal string**.
+    - `metadata` and `builder` are serialized as `0x`-prefixed **bytes32** hex strings.
+    - `salt` is serialized as a JSON integer, and REST `expiration` remains `"0"` for GTC while being excluded from the signed struct.
+  - Added `POLY_SIGNATURE_TYPE` env var (defaults to `2`) to declare wallet type: `0` (EOA), `1` (POLY_PROXY), `2` (GNOSIS_SAFE) (`src/config.rs`).
+  - Added optional `POLY_BUILDER_CODE` (bytes32 hex) to attribute orders via the onchain `builder` field (defaults to zero when unset) (`src/polymarket/live_clob.rs`, `src/bin/plumbing_test.rs`).
+  - Note: there is no published Polymarket v2 Rust SDK at the time of this change; we hand-roll the v2 signing + REST wire format.
+- Collateral migration: updated collateral denomination/naming to **pUSD** across the bot surfaces (CLI labels, strategy PnL fields, and sizing terminology) and added a read-only on-chain pUSD balance checker (`src/bin/check_pusd_balance.rs`).
+
+### Safety / Risk
+
+- Added requirement for an `InventoryTracker` (stubbed local wallet initialized with exactly **$100.00 USDC**) and a strict **Kill Switch**: if balance reaches **<= $0.00**, the bot must immediately halt all trading operations and shut down to prevent zombie trading.
+
+### Execution / Accounting
+
+- Clarified that because the bot hits the **Ask**, it must treat executions as **TAKER BUYs** for sizing/accounting.
+- Added requirement to wire fee accounting in `sizing.rs` for Polymarket fees **taken in shares**: bot spends `gross_usdc` and receives `net_shares` (gross shares minus fee taken in shares).
+

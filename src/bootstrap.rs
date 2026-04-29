@@ -7,7 +7,7 @@ use anyhow::Result;
 use tokio::sync::broadcast;
 
 use crate::binance::{BinanceClient, BinanceTick};
-use crate::oracle::OracleClient;
+use crate::feeds::binance_spot::{BinanceSpotDriftFeed, ClosedKline, SpotPriceSnapshot};
 use crate::polymarket::{GammaClient, MarketDuration, MarketManager};
 
 /// Default Gamma HTTP client (same as other call sites).
@@ -24,13 +24,19 @@ pub fn spawn_binance(coin: &str) -> broadcast::Receiver<BinanceTick> {
     rx
 }
 
-/// Spawn Polymarket RTDS oracle feed in the background; returns a price receiver.
-pub fn spawn_oracle(coin: &str) -> broadcast::Receiver<f64> {
-    let (client, rx) = OracleClient::new(coin);
-    tokio::spawn(async move {
-        client.run().await;
-    });
-    rx
+/// Spawn Binance trades + 15m kline feed and emit `SpotPriceSnapshot` for drift-from-open,
+/// plus closed-candle events via the returned [`ClosedKline`] receiver (subscribe before `start`).
+pub fn spawn_binance_spot_snapshots(
+    coin: &str,
+) -> (
+    broadcast::Receiver<SpotPriceSnapshot>,
+    broadcast::Receiver<ClosedKline>,
+) {
+    let trade_rx = spawn_binance(coin);
+    let (feed, snap_rx) = BinanceSpotDriftFeed::new();
+    let closed_rx = feed.subscribe_closed_klines();
+    feed.start(coin, trade_rx);
+    (snap_rx, closed_rx)
 }
 
 /// Start `MarketManager`, then block until the first orderbook event arrives.

@@ -10,12 +10,19 @@
 pub mod signer;
 pub mod gamma;
 pub mod clob;
+pub mod live_clob;
+pub mod book_helpers;
 pub mod pricing;
 pub mod ws;
 pub mod market_manager;
 
 pub use gamma::{try_resolved_up_down, GammaClient, GammaMarket};
-pub use clob::{ClobClient, ClobError, OrderBookResponse, OrderResponse};
+pub use clob::{ClobClient, ClobError, OrderBookResponse};
+pub use live_clob::{ApiCreds, LiveClob};
+pub use book_helpers::{
+    best_ask, best_ask_for_side_from_books, side_for_snapshot, token_id_for_side, walk_book_for_fak_buy,
+    WalkResult, UpDownSide,
+};
 pub use pricing::round_to_tick;
 pub use ws::{
     MarketWebSocket, OrderbookLevel, OrderbookSnapshot, ParsedEvent, ParsedPriceChange,

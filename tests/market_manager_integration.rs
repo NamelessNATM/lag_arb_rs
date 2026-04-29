@@ -8,6 +8,7 @@ use lag_arb_rs::polymarket::{GammaClient, MarketDuration, MarketManager};
 /// so it is best run manually (e.g. `cargo test --test market_manager_integration`)
 /// rather than on every CI run.
 #[tokio::test]
+#[ignore]
 async fn market_manager_emits_orderbook_snapshot_for_eth() {
     dotenvy::dotenv().ok();
 

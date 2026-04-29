@@ -2,7 +2,7 @@
 //!
 //! Requires `POLY_PRIVATE_KEY`, `POLY_SAFE_ADDRESS`, optional `POLY_CLOB_HOST` / `POLY_CHAIN_ID`.
 
-mod clob;
+// Use the shared live CLOB implementation from the library crate.
 
 use std::collections::HashMap;
 use std::fs::OpenOptions;
@@ -18,7 +18,7 @@ use tokio::sync::Mutex;
 use lag_arb_rs::config::Config;
 use lag_arb_rs::polymarket::{GammaClient, MarketDuration, MarketManager};
 
-use clob::{spawn_user_fill_listener, LiveClob};
+use lag_arb_rs::polymarket::live_clob::{spawn_user_fill_listener, LiveClob};
 
 fn now_ms() -> u128 {
     SystemTime::now()
@@ -96,7 +96,14 @@ async fn main() -> Result<()> {
         .map_err(|_| anyhow!("orderbook channel closed"))?;
 
     let clob = Arc::new(
-        LiveClob::new(&cfg.private_key, &cfg.safe_address, &cfg.clob_host, cfg.chain_id).await?,
+        LiveClob::new(
+            &cfg.private_key,
+            &cfg.safe_address,
+            &cfg.clob_host,
+            cfg.chain_id,
+            cfg.signature_type,
+        )
+        .await?,
     );
     let _heartbeat = clob.spawn_heartbeat();
 

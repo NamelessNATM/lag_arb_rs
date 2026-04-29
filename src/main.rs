@@ -1,4 +1,4 @@
-//! Lag arbitrage bot: Binance leads Polymarket; buy on Binance move, sell when PM catches up.
+//! Lag arbitrage bot: Binance leads Polymarket; BUY-only scaffold (no exits).
 //! Config from .env (POLY_*) and CLI args.
 
 use std::sync::Arc;
@@ -10,7 +10,7 @@ use tokio::signal;
 
 use lag_arb_rs::bootstrap;
 use lag_arb_rs::config::{Config, ConfigError};
-use lag_arb_rs::polymarket::{ClobClient, MarketDuration};
+use lag_arb_rs::polymarket::{ClobClient, LiveClob, MarketDuration};
 use lag_arb_rs::strategy::LagArbStrategy;
 use lag_arb_rs::tui::{run_tui, SharedStatus, StatusSnapshot};
 
@@ -22,22 +22,27 @@ struct Cli {
     #[arg(long, default_value = "ETH")]
     coin: String,
 
-    /// Order size in USDC
+    /// Order size in pUSD
     #[arg(long, default_value = "5")]
     size: f64,
-
-    /// Max hold time in seconds before time-stop sell
-    #[arg(long, default_value = "2")]
-    time_stop: u64,
 
     /// Paper mode: log orders, do not send to CLOB
     #[arg(long)]
     paper: bool,
+
+    /// Minimum edge `(fair - best_ask)` for buys; default 0.01. Pace-aware logic may require more when ahead of the spend curve (`PACE_EDGE_SLOPE`).
+    #[arg(long, default_value = "0.01")]
+    edge_floor: f64,
 }
 
 #[tokio::main]
 async fn main() -> Result<()> {
     dotenvy::dotenv().ok();
+
+    // Install a process-wide default rustls CryptoProvider before any TLS handshake.
+    // Required because the dep graph activates both `aws-lc-rs` and `ring` provider
+    // features on rustls 0.23, which otherwise panics on first use.
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 
     let cli = Cli::parse();
 
@@ -46,19 +51,8 @@ async fn main() -> Result<()> {
         std::process::exit(1);
     }
 
-    let default_time_stop = 1;
-    let effective_time_stop = if cli.time_stop == default_time_stop {
-        match cli.coin.as_str() {
-            "XRP" => 5,
-            "BTC" | "ETH" => default_time_stop,
-            _ => default_time_stop,
-        }
-    } else {
-        cli.time_stop
-    };
-
-    let config = match Config::from_env() {
-        Ok(c) => c.with_cli(cli.coin.clone(), cli.size, effective_time_stop, cli.paper),
+    let config = match Config::from_env_for_mode(cli.paper) {
+        Ok(c) => c.with_cli(cli.coin.clone(), cli.size, cli.paper, cli.edge_floor),
         Err(e) => {
             eprintln!("Config error: {}", e);
             match e {
@@ -75,12 +69,16 @@ async fn main() -> Result<()> {
 
     println!("lag_arb_rs config:");
     println!("  coin:          {}", config.coin);
-    println!("  size:          {} USDC", config.size);
-    println!("  time_stop:     {}s", config.time_stop_secs);
+    println!("  size:          {} pUSD", config.size);
     println!("  paper:         {}", config.paper);
+    println!("  edge_floor:    {}", config.edge_floor);
     println!("  clob_host:     {}", config.clob_host);
     println!("  chain_id:      {}", config.chain_id);
-    println!("  safe_address:  {}...", &config.safe_address[..10]);
+    if config.safe_address.is_empty() {
+        println!("  safe_address:  <unset>");
+    } else {
+        println!("  safe_address:  {}...", &config.safe_address[..10]);
+    }
 
     let gamma = bootstrap::connect_gamma()?;
     match gamma.get_current_15m_market(&config.coin).await? {
@@ -115,8 +113,35 @@ async fn main() -> Result<()> {
 
     let clob_client = ClobClient::new_stub();
 
-    let binance_rx = bootstrap::spawn_binance(&config.coin);
-    let oracle_rx = bootstrap::spawn_oracle(&config.coin);
+    // In live mode, derive an L2 API key and build the shared LiveClob executor.
+    // Paper mode skips this so it can run without credentials.
+    let live_clob: Option<Arc<LiveClob>> = if config.paper {
+        None
+    } else {
+        match LiveClob::new(
+            &config.private_key,
+            &config.safe_address,
+            &config.clob_host,
+            config.chain_id,
+            config.signature_type,
+        )
+        .await
+        {
+            Ok(c) => Some(Arc::new(c)),
+            Err(e) => {
+                eprintln!("Failed to initialize LiveClob (live mode): {e}");
+                std::process::exit(1);
+            }
+        }
+    };
+    if let Some(ref lc) = live_clob {
+        let _heartbeat = lc.spawn_heartbeat();
+        println!("LiveClob ready (L2 API key derived; heartbeat task spawned).");
+    } else {
+        println!("LiveClob: skipped (paper mode).");
+    }
+
+    let (spot_rx, closed_kline_rx) = bootstrap::spawn_binance_spot_snapshots(&config.coin);
 
     let status: SharedStatus = Arc::new(tokio::sync::RwLock::new(StatusSnapshot {
         coin: config.coin.clone(),
@@ -124,14 +149,23 @@ async fn main() -> Result<()> {
         ..StatusSnapshot::default()
     }));
 
-    let mut strategy = LagArbStrategy::new(
+    let mut strategy = match LagArbStrategy::new(
         config,
         manager.clone(),
         clob_client,
-        binance_rx,
-        oracle_rx,
+        live_clob,
+        spot_rx,
+        closed_kline_rx,
         status.clone(),
-    );
+    ) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("Failed to initialize strategy: {e}");
+            std::process::exit(1);
+        }
+    };
+
+    strategy.bootstrap_binance_resolution_backfill().await;
 
     let tui_handle = {
         let status_clone = status.clone();
@@ -147,6 +181,8 @@ async fn main() -> Result<()> {
         res = strategy.run() => {
             if let Err(e) = res {
                 eprintln!("Strategy exited with error: {}", e);
+                // Phase 4 kill-switch should hard-stop trading; exit non-zero.
+                std::process::exit(2);
             } else {
                 println!("Strategy run completed.");
             }
@@ -156,6 +192,7 @@ async fn main() -> Result<()> {
         }
     }
 
+    strategy.shutdown();
     tui_handle.abort();
 
     let stats = &strategy.stats;
@@ -169,7 +206,7 @@ async fn main() -> Result<()> {
     println!("  trades_closed:  {}", stats.trades_closed);
     println!("  winning_trades: {}", stats.winning_trades);
     println!("  losing_trades:  {}", stats.losing_trades);
-    println!("  total_pnl_usdc: {:.6}", stats.total_pnl_usdc);
+    println!("  total_pnl_pusd: {:.6}", stats.total_pnl_pusd);
     println!("  win_rate:       {:.2}%", win_rate);
 
     Ok(())

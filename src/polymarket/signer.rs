@@ -2,7 +2,7 @@
 //!
 //! Used to sign the ClobAuth message for API key derivation via CLOB `POST /auth/derive-api-key`.
 
-use alloy::primitives::{Address, U256};
+use alloy::primitives::{Address, B256, U256};
 use alloy::signers::local::PrivateKeySigner;
 use alloy::signers::Signer;
 use alloy::sol;
@@ -29,39 +29,27 @@ sol! {
         string message;
     }
 
-    /// EIP-712 Order struct used by the Polymarket CTF Exchange.
+    /// EIP-712 Order struct used by the Polymarket CTF Exchange (CLOB V2).
     ///
-    /// This must match the official ORDER_STRUCTURE from the TypeScript clob-client:
-    /// https://github.com/Polymarket/clob-client/blob/main/src/order-utils/exchange.order.const.ts
+    /// This matches the V2 migration docs:
+    /// - `taker`, `expiration`, `nonce`, `feeRateBps` removed from the signed struct
+    /// - `timestamp`, `metadata`, `builder` added
     ///
-    /// ORDER_STRUCTURE = [
-    ///   { name: "salt", type: "uint256" },
-    ///   { name: "maker", type: "address" },
-    ///   { name: "signer", type: "address" },
-    ///   { name: "taker", type: "address" },
-    ///   { name: "tokenId", type: "uint256" },
-    ///   { name: "makerAmount", type: "uint256" },
-    ///   { name: "takerAmount", type: "uint256" },
-    ///   { name: "expiration", type: "uint256" },
-    ///   { name: "nonce", type: "uint256" },
-    ///   { name: "feeRateBps", type: "uint256" },
-    ///   { name: "side", type: "uint8" },
-    ///   { name: "signatureType", type: "uint8" },
-    /// ];
+    /// Note: `expiration` still exists in the REST `/order` body for GTC/GTD,
+    /// but it is NOT part of the EIP-712 signed payload in V2.
     #[derive(Debug)]
     struct Order {
         uint256 salt;
         address maker;
         address signer;
-        address taker;
         uint256 tokenId;
         uint256 makerAmount;
         uint256 takerAmount;
-        uint256 expiration;
-        uint256 nonce;
-        uint256 feeRateBps;
         uint8 side;
         uint8 signatureType;
+        uint256 timestamp;
+        bytes32 metadata;
+        bytes32 builder;
     }
 }
 
@@ -81,17 +69,19 @@ pub struct ExchangeOrder {
     pub salt: U256,
     pub maker: Address,
     pub signer: Address,
-    pub taker: Address,
     pub token_id: U256,
     pub maker_amount: U256,
     pub taker_amount: U256,
-    pub expiration: U256,
-    pub nonce: U256,
-    pub fee_rate_bps: U256,
     /// 0 = BUY, 1 = SELL (see Side enum in clob-client)
     pub side: u8,
-    /// Signature type (e.g. 2 = EOA / EIP-712, matching clob-client's SignatureType::EOA)
+    /// Signature type (0 = EOA, 1 = POLY_PROXY, 2 = POLY_GNOSIS_SAFE)
     pub signature_type: u8,
+    /// Order creation time in milliseconds (used for uniqueness in CLOB V2).
+    pub timestamp_ms: U256,
+    /// Reserved bytes32 metadata (CLOB V2).
+    pub metadata: B256,
+    /// Integrator attribution (bytes32). Zero unless using a builder code.
+    pub builder: B256,
 }
 
 impl OrderSigner {
@@ -164,7 +154,7 @@ impl OrderSigner {
     ) -> Result<String, SignerError> {
         let domain = eip712_domain!(
             name: "Polymarket CTF Exchange",
-            version: "1",
+            version: "2",
             chain_id: chain_id,
             verifying_contract: exchange_address,
         );
@@ -173,15 +163,14 @@ impl OrderSigner {
             salt: order.salt,
             maker: order.maker,
             signer: order.signer,
-            taker: order.taker,
             tokenId: order.token_id,
             makerAmount: order.maker_amount,
             takerAmount: order.taker_amount,
-            expiration: order.expiration,
-            nonce: order.nonce,
-            feeRateBps: order.fee_rate_bps,
             side: order.side,
             signatureType: order.signature_type,
+            timestamp: order.timestamp_ms,
+            metadata: order.metadata,
+            builder: order.builder,
         };
 
         let sig = self
@@ -295,15 +284,14 @@ mod tests {
             salt: U256::from(1u64),
             maker: signer.address,
             signer: signer.address,
-            taker: Address::ZERO,
             token_id: U256::from(123u64),
             maker_amount: U256::from(1_000_000u64),
             taker_amount: U256::from(900_000u64),
-            expiration: U256::from(0u64),
-            nonce: U256::from(42u64),
-            fee_rate_bps: U256::from(0u64),
             side: 0u8,
-            signature_type: 2u8,
+            signature_type: 0u8,
+            timestamp_ms: U256::from(1_713_398_400_000u64),
+            metadata: B256::ZERO,
+            builder: B256::ZERO,
         };
 
         let sig_hex = signer
@@ -316,7 +304,7 @@ mod tests {
         // Verify signature recovers the signer address.
         let domain = eip712_domain!(
             name: "Polymarket CTF Exchange",
-            version: "1",
+            version: "2",
             chain_id: 137u64,
             verifying_contract: exchange_address,
         );
@@ -325,15 +313,14 @@ mod tests {
             salt: order.salt,
             maker: order.maker,
             signer: order.signer,
-            taker: order.taker,
             tokenId: order.token_id,
             makerAmount: order.maker_amount,
             takerAmount: order.taker_amount,
-            expiration: order.expiration,
-            nonce: order.nonce,
-            feeRateBps: order.fee_rate_bps,
             side: order.side,
             signatureType: order.signature_type,
+            timestamp: order.timestamp_ms,
+            metadata: order.metadata,
+            builder: order.builder,
         };
 
         let hash = payload.eip712_signing_hash(&domain);
