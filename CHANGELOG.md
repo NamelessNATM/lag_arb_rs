@@ -48,6 +48,23 @@ Explicitly **still deferred** (unchanged): latency injection, network jitter/fau
   - Safe-to-sync protocol: write `*.parquet.tmp`, fsync, then atomic rename to `*.parquet`.
   - Under backpressure, capture drops events and emits a WARN summary of drops per 60s.
 
+### Phase 5 — Ratatui dashboard TUI (jitter-free)
+
+- Upgraded the `tui` binary to a **Ratatui + Crossterm** dashboard UI to eliminate jitter and support the expanded wireframe layout (`src/bin/tui.rs`, `src/tui.rs`).
+- Implemented a decoupled architecture:
+  - UDP receiver task updates a `tokio::sync::watch` channel with the latest `StatusSnapshot` (malformed packets are silently dropped).
+  - Fixed-rate render loop at **15 FPS** (`tokio::time::interval`) draws the latest snapshot, removing burst-driven jitter.
+  - TUI maintains its own local history (`VecDeque<f64>`) for **PnL** and **drift** sparklines/graphs.
+- Added robust terminal lifecycle handling (raw mode + alternate screen init, guaranteed cleanup on exit) so terminals don’t get stuck after closing the TUI.
+
+### Phase 5 — Master launcher (process orchestration)
+
+- Added a `launcher` binary to manage lifecycle of both `bot` and `tui`:
+  - Runs `cargo build --release` before starting processes.
+  - Spawns `target/release/bot` in the background, delays briefly, then runs `target/release/tui` in the foreground with inherited stdio.
+  - When the TUI exits, the launcher explicitly kills and reaps the bot child process to avoid zombie trading processes (`src/bin/launcher.rs`).
+- Launcher now forwards its own CLI arguments (e.g., `--coin BTC`, `--paper`) **only to the bot** via `Command::args(&args)`; the TUI receives no CLI args and remains UDP-driven (`src/bin/launcher.rs`).
+
 ### Phase 4 — Execution engine (inventory, scaled caps, de-dup, persistence)
 
 - Added paper `InventoryTracker` with free/locked tracking and kill-switch guard (`src/risk/inventory.rs`, `src/risk/mod.rs`).
@@ -76,6 +93,17 @@ Explicitly **still deferred** (unchanged): latency injection, network jitter/fau
   - price ceiling: best ask ≤ 0.99
   - edge floor: `(fair - best_ask) >= edge_floor` (CLI flag, default 0.01)
 - Added pinned Python/scipy numeric reference tests to lock both the formula and calibration against drift.
+
+### Phase 3 — UDP status emitter (bot side)
+
+- Replaced in-process `Arc<RwLock<StatusSnapshot>>` sharing with an owned `StatusSnapshot` inside the strategy and a **non-blocking** UDP fire-and-forget emitter to `127.0.0.1:42069` (`src/strategy.rs`).
+- Added `serde` derives (`Serialize`, `Deserialize`) for `StatusSnapshot`, `SideBookView`, and `RecentLogBuffer`, and added `bincode` serialization for snapshot export (`src/status.rs`, `Cargo.toml`).
+- Status snapshots are serialized + sent after the same mutation points as before (`sync_status`, `update_orderbook_view`, `update_binance_display`), and all `send_to` OS errors are intentionally ignored so the bot never stalls.
+- Bot entrypoint no longer spawns or aborts the TUI task (`src/bin/bot.rs`, mirrored in `src/main.rs`).
+
+### Phase 4 — UDP receiver (TUI side)
+
+- Added a dedicated `tui` binary that binds `127.0.0.1:42069`, receives UDP datagrams, and deserializes bincode `StatusSnapshot` packets; malformed packets are silently dropped (`src/bin/tui.rs`). (Rendering was later upgraded in Phase 5 to Ratatui/Crossterm.)
 
 ### Phase 2 — Plumbing integration (Binance drift feed + shared live CLOB)
 

@@ -23,7 +23,7 @@ use crate::polymarket::{
 };
 use crate::signals::fair_price::{fair_price_down, fair_price_up, FairPriceParams};
 use crate::sizing;
-use crate::tui::{RecentLogBuffer, SharedStatus};
+use crate::status::{RecentLogBuffer, StatusSnapshot};
 use crate::risk::inventory::{
     Clock, InventoryError, InventoryTracker, ResolutionSummary, SystemClock,
 };
@@ -39,6 +39,7 @@ const TAU_MIN_S: i64 = 120;
 const DRIFT_MIN_BPS: f64 = 0.0;
 const DRIFT_MAX_BPS: f64 = f64::INFINITY;
 const PRICE_CEILING: f64 = 0.99;
+const STATUS_UDP_ADDR: &str = "127.0.0.1:42069";
 
 const FIRST_BUY_PUSD: f64 = 4.00;
 const FOLLOW_ON_BUY_PUSD: f64 = 2.50;
@@ -199,8 +200,9 @@ pub struct LagArbStrategy {
     /// Avoids spamming the recent-events buffer every tick when the cap is reached.
     last_logged_cap_block: Option<(String, u32, u32)>,
 
-    status: SharedStatus,
+    status: StatusSnapshot,
     log_buffer: RecentLogBuffer,
+    udp_sock: std::net::UdpSocket,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -304,7 +306,6 @@ impl LagArbStrategy {
         live_clob: Option<Arc<LiveClob>>,
         spot_rx: broadcast::Receiver<SpotPriceSnapshot>,
         closed_kline_rx: broadcast::Receiver<ClosedKline>,
-        status: SharedStatus,
     ) -> Result<Self, StrategyError> {
         let cfg = StrategyConfig::from(&config);
         let book_rx = market_manager.subscribe_books();
@@ -344,6 +345,11 @@ impl LagArbStrategy {
         let phase5 = Some(Phase5CsvLogger::new(phase5_base.clone()));
         let resolution_audit = Some(ResolutionAuditLogger::new(&phase5_base));
         let (gamma_resolution_tx, gamma_resolution_rx) = tokio::sync::mpsc::unbounded_channel();
+
+        let udp_sock = std::net::UdpSocket::bind("0.0.0.0:0").map_err(|e| {
+            StrategyError::Config(format!("udp bind failed: {e}"))
+        })?;
+        let _ = udp_sock.set_nonblocking(true);
 
         let mut out = Self {
             cfg,
@@ -391,8 +397,13 @@ impl LagArbStrategy {
             last_logged_bucket_mismatch: None,
             last_logged_non_tradeable_slug: None,
             last_logged_cap_block: None,
-            status,
+            status: StatusSnapshot {
+                coin: config.coin.clone(),
+                paper: config.paper,
+                ..StatusSnapshot::default()
+            },
             log_buffer: RecentLogBuffer::new(20),
+            udp_sock,
         };
 
         if let Some(p) = load_phase4_state() {
@@ -427,7 +438,15 @@ impl LagArbStrategy {
             out.max_buys_in_market, available, safety_factor
         ));
 
+        out.emit_status_udp();
         Ok(out)
+    }
+
+    fn emit_status_udp(&self) {
+        let Ok(bytes) = bincode::serialize(&self.status) else {
+            return;
+        };
+        let _ = self.udp_sock.send_to(&bytes, STATUS_UDP_ADDR);
     }
 
     /// After inventory load: REST-fetch Binance klines for stale held positions (`slug_ts` older than 15m).
@@ -1450,15 +1469,12 @@ impl LagArbStrategy {
     }
 
     async fn update_binance_display(&mut self, price: f64) {
-        let mut guard = self.status.write().await;
-        guard.binance_price = Some(price);
+        self.status.binance_price = Some(price);
+        self.emit_status_udp();
     }
 
     async fn sync_status(&mut self, _current_price: Option<f64>) {
-        use crate::tui::StatusSnapshot;
-
-        let mut guard = self.status.write().await;
-        let snap: &mut StatusSnapshot = &mut *guard;
+        let snap: &mut StatusSnapshot = &mut self.status;
 
         snap.coin = self.cfg.coin.clone();
         snap.paper = self.cfg.paper;
@@ -1609,6 +1625,7 @@ impl LagArbStrategy {
         snap.recent_events = self.log_buffer.snapshot();
 
         self.stats.total_pnl_pusd = self.inv.realized_pnl_pusd();
+        self.emit_status_udp();
     }
 
     async fn update_orderbook_view(&mut self, snapshot: &OrderbookSnapshot, mid: f64) {
@@ -1619,7 +1636,6 @@ impl LagArbStrategy {
             None => return,
         };
 
-        let mut guard = self.status.write().await;
         let side = if Some(snapshot.asset_id.as_str()) == market.up_token() {
             Some("up")
         } else if Some(snapshot.asset_id.as_str()) == market.down_token() {
@@ -1629,8 +1645,8 @@ impl LagArbStrategy {
         };
 
         let target = match side {
-            Some("up") => &mut guard.up,
-            Some("down") => &mut guard.down,
+            Some("up") => &mut self.status.up,
+            Some("down") => &mut self.status.down,
             _ => return,
         };
 
@@ -1645,6 +1661,7 @@ impl LagArbStrategy {
         let best_bid = snapshot.bids.first().map(|b| b.price).unwrap_or(0.0);
         let best_ask = snapshot.asks.first().map(|a| a.price).unwrap_or(0.0);
         target.spread = if best_bid > 0.0 && best_ask > 0.0 { best_ask - best_bid } else { 0.0 };
+        self.emit_status_udp();
     }
 
     fn push_event(&mut self, msg: String) {

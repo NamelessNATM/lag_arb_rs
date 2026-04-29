@@ -1,205 +1,75 @@
-//! Lightweight terminal UI for the lag‑arb bot.
-//!
-//! Renders a boxed dashboard layout (wireframe): header, account/market panels,
-//! signals, dual order book, recent events. Runs in its own task off the hot path.
+//! Ratatui-based dashboard for watching the bot over UDP.
 
 use std::collections::VecDeque;
-use std::fmt::Write as FmtWrite;
-use std::sync::Arc;
-use std::time::Duration;
+use std::time::{SystemTime, UNIX_EPOCH};
 
-use tokio::sync::RwLock;
+use crate::status::StatusSnapshot;
+use ratatui::layout::{Constraint, Direction, Layout, Rect};
+use ratatui::prelude::{Alignment, Color, Frame, Line, Span, Style};
+use ratatui::widgets::{Block, Borders, Cell, List, ListItem, Paragraph, Row, Sparkline, Table, Wrap};
 
-use crate::polymarket::MarketManager;
-
-/// Minimal ANSI color helpers (mirrors `lib/console.py::Colors`).
-mod colors {
-    pub const RESET: &str = "\x1b[0m";
-    pub const BOLD: &str = "\x1b[1m";
-    pub const DIM: &str = "\x1b[2m";
-
-    pub const RED: &str = "\x1b[91m";
-    pub const GREEN: &str = "\x1b[92m";
-    pub const YELLOW: &str = "\x1b[93m";
-    pub const BLUE: &str = "\x1b[94m";
-    pub const MAGENTA: &str = "\x1b[95m";
-    pub const CYAN: &str = "\x1b[96m";
-    pub const WHITE: &str = "\x1b[97m";
-}
-
-/// Compact representation of one side of the orderbook for display.
-#[derive(Debug, Clone, Default)]
-pub struct SideBookView {
-    pub bids: Vec<(f64, f64)>,
-    pub asks: Vec<(f64, f64)>,
-    pub mid: f64,
-    pub spread: f64,
-    /// Sum of sizes across all bid levels in the last snapshot.
-    pub total_bid_depth: f64,
-    /// Sum of sizes across all ask levels in the last snapshot.
-    pub total_ask_depth: f64,
-    pub bid_levels: usize,
-    pub ask_levels: usize,
-}
-
-/// Snapshot of strategy + market state to render.
 #[derive(Debug, Clone)]
-pub struct StatusSnapshot {
-    pub coin: String,
-    pub paper: bool,
-
-    pub state: String,
-
-    // Strategy-visible market context (copied into snapshot once per tick).
-    pub market_slug: Option<String>,
-    pub time_left_s: Option<i64>,
-
-    // Strategy inputs / freshness (ms).
-    pub drift_bps_raw: Option<f64>,
-    pub spot_age_ms: Option<u64>,
-    pub ask_age_ms: Option<u64>,
-
-    // Best asks (top-of-book, per side).
-    pub up_ask: Option<f64>,
-    pub down_ask: Option<f64>,
-
-    // Signal outputs.
-    pub fair_price: Option<f64>,
-    pub fair_edge: Option<f64>,
-    pub edge_floor: f64,
-
-    // Gates (hard lock).
-    pub drift_ok: bool,
-    pub time_ok: bool,
-    pub price_ok: bool,
-    pub data_ok: bool,
-    pub gate_fail_reason: Option<String>,
-
-    // Execution state (total buys / cap).
-    pub buy_count: u32,
-    pub max_buys_for_market: u32,
-
-    /// Lots opened this market by outcome side (derived from held lots).
-    pub buys_up_market: u32,
-    pub buys_down_market: u32,
-
-    pub total_lots_held: usize,
-
-    /// Session baseline for bankroll % display (`available_for_kill_check` at startup).
-    pub session_started_bankroll_pusd: f64,
-    pub pnl_session_pusd: Option<f64>,
-    pub trades_opened_session: u32,
-    pub trades_closed_session: u32,
-
-    // Inventory / kill-switch state.
-    pub free_balance_pusd: f64,
-    pub locked_balance_pusd: f64,
-    pub pending_redemption_pusd: f64,
-    pub available_for_kill_check_pusd: f64,
-
-    /// Live Binance spot last price (USD).
-    pub binance_price: Option<f64>,
-    pub binance_candle_open: Option<f64>,
-    pub binance_kline_start_ms: Option<u64>,
-    pub last_trade_wall_ms: Option<u64>,
-    pub last_kline_wall_ms: Option<u64>,
-
-    pub up: SideBookView,
-    pub down: SideBookView,
-
-    pub recent_events: Vec<String>,
+pub struct HistorySeries {
+    pub values: Vec<u64>,
+    pub min: Option<f64>,
+    pub max: Option<f64>,
 }
 
-impl Default for StatusSnapshot {
-    fn default() -> Self {
+impl HistorySeries {
+    pub fn from_f64(series: &VecDeque<f64>) -> Self {
+        if series.is_empty() {
+            return Self {
+                values: Vec::new(),
+                min: None,
+                max: None,
+            };
+        }
+        let mut min = f64::INFINITY;
+        let mut max = f64::NEG_INFINITY;
+        for &v in series.iter() {
+            if v.is_finite() {
+                min = min.min(v);
+                max = max.max(v);
+            }
+        }
+        if !min.is_finite() || !max.is_finite() {
+            return Self {
+                values: Vec::new(),
+                min: None,
+                max: None,
+            };
+        }
+
+        // Sparkline needs u64. Shift + scale into a positive range.
+        let scale = 100.0; // 0.01 resolution for both PnL and drift
+        let pad = 1.0; // keep a little headroom
+        let lo = (min - pad) * scale;
+        let mut out: Vec<u64> = Vec::with_capacity(series.len());
+        for &v in series.iter() {
+            let vv = if v.is_finite() { v } else { min };
+            let shifted = (vv * scale) - lo;
+            out.push(shifted.max(0.0).round() as u64);
+        }
+
         Self {
-            coin: String::new(),
-            paper: true,
-            state: String::new(),
-            market_slug: None,
-            time_left_s: None,
-            drift_bps_raw: None,
-            spot_age_ms: None,
-            ask_age_ms: None,
-            up_ask: None,
-            down_ask: None,
-            fair_price: None,
-            fair_edge: None,
-            edge_floor: 0.0,
-            drift_ok: false,
-            time_ok: false,
-            price_ok: false,
-            data_ok: false,
-            gate_fail_reason: None,
-            buy_count: 0,
-            max_buys_for_market: 0,
-            buys_up_market: 0,
-            buys_down_market: 0,
-            total_lots_held: 0,
-            session_started_bankroll_pusd: 0.0,
-            pnl_session_pusd: None,
-            trades_opened_session: 0,
-            trades_closed_session: 0,
-            free_balance_pusd: 0.0,
-            locked_balance_pusd: 0.0,
-            pending_redemption_pusd: 0.0,
-            available_for_kill_check_pusd: 0.0,
-            binance_price: None,
-            binance_candle_open: None,
-            binance_kline_start_ms: None,
-            last_trade_wall_ms: None,
-            last_kline_wall_ms: None,
-            up: SideBookView::default(),
-            down: SideBookView::default(),
-            recent_events: Vec::new(),
+            values: out,
+            min: Some(min),
+            max: Some(max),
         }
     }
 }
 
-/// Shared state between strategy and TUI.
-pub type SharedStatus = Arc<RwLock<StatusSnapshot>>;
-
-/// Small ring buffer for recent log lines.
-#[derive(Debug)]
-pub struct RecentLogBuffer {
-    max_size: usize,
-    lines: VecDeque<String>,
-}
-
-impl RecentLogBuffer {
-    pub fn new(max_size: usize) -> Self {
-        Self {
-            max_size,
-            lines: VecDeque::with_capacity(max_size),
-        }
-    }
-
-    pub fn push(&mut self, line: String) {
-        if self.lines.len() == self.max_size {
-            self.lines.pop_front();
-        }
-        self.lines.push_back(line);
-    }
-
-    pub fn snapshot(&self) -> Vec<String> {
-        self.lines.iter().cloned().collect()
-    }
+#[derive(Debug, Clone)]
+pub struct UiHistory {
+    pub pnl: HistorySeries,
+    pub drift_bps: HistorySeries,
 }
 
 fn wall_now_ms() -> u64 {
-    use std::time::{SystemTime, UNIX_EPOCH};
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_millis() as u64
-}
-
-/// Time until current 15m candle closes (Binance bucket end).
-fn format_bucket_countdown(kline_start_ms: u64) -> Option<String> {
-    let close_ms = kline_start_ms.saturating_add(15 * 60 * 1000);
-    let now_ms = wall_now_ms();
-    let rem_s = ((close_ms as i128) - (now_ms as i128)).max(0) as i64;
-    Some(format_bucket_close_secs(rem_s))
 }
 
 fn format_bucket_close_secs(total_secs: i64) -> String {
@@ -215,612 +85,455 @@ fn format_bucket_close_secs(total_secs: i64) -> String {
     }
 }
 
-/// Wireframe-style feed segment: `[^ 1.6s]` when fresh, `[X 1326s]` when stale/missing.
-fn format_feed_segment(label: &str, age_secs: Option<f64>) -> String {
-    use colors::*;
-    match age_secs {
-        None => format!("{label} [{RED}X —{RESET}]"),
-        Some(a) if a < 2.0 => format!("{label} [{GREEN}^{a:.1}s{RESET}]"),
-        Some(a) => format!("{label} [{RED}X {a:.1}s{RESET}]"),
+fn format_bucket_countdown(kline_start_ms: u64) -> Option<String> {
+    let close_ms = kline_start_ms.saturating_add(15 * 60 * 1000);
+    let now_ms = wall_now_ms();
+    let rem_s = ((close_ms as i128) - (now_ms as i128)).max(0) as i64;
+    Some(format_bucket_close_secs(rem_s))
+}
+
+fn conn_color(spot_age_ms: Option<u64>, ask_age_ms: Option<u64>) -> Color {
+    let s = spot_age_ms.unwrap_or(u64::MAX);
+    let a = ask_age_ms.unwrap_or(u64::MAX);
+    if s >= 2_000 || a >= 2_000 {
+        Color::Red
+    } else if s >= 1_000 || a >= 1_000 {
+        Color::Yellow
+    } else {
+        Color::Green
     }
 }
 
-fn format_pnl_session_colored(pnl: f64, started_bankroll: f64) -> String {
-    use colors::*;
-    if pnl > 1e-9 {
-        format!("{GREEN}+${:.2}{RESET}", pnl)
-    } else if pnl.abs() <= 1e-9 {
-        format!("${:.2}", 0.0_f64)
+fn countdown_label(time_left_s: Option<i64>) -> (String, Color) {
+    let Some(t) = time_left_s else {
+        return ("--:--".to_string(), Color::Gray);
+    };
+    if t <= 0 {
+        return ("ENDED".to_string(), Color::Red);
+    }
+    let mins = t / 60;
+    let secs = t % 60;
+    let color = if t <= 60 {
+        Color::Red
+    } else if t <= 180 {
+        Color::Yellow
     } else {
-        let loss = -pnl;
-        let thresh = started_bankroll.max(1e-9) * 0.10;
-        if loss < thresh {
-            format!("{YELLOW}-${:.2}{RESET}", loss)
-        } else {
-            format!("{RED}-${:.2}{RESET}", loss)
+        Color::Green
+    };
+    (format!("{mins:02}:{secs:02}"), color)
+}
+
+fn kill_badge(avail: f64) -> (&'static str, Color) {
+    if avail <= 0.0 {
+        ("ARMED — TRADING HALTED", Color::Red)
+    } else if avail <= 5.0 {
+        ("WARN", Color::Yellow)
+    } else if avail <= 10.0 {
+        ("OK", Color::White)
+    } else {
+        ("SAFE", Color::Green)
+    }
+}
+
+fn pct_change(now: f64, started: f64) -> Option<f64> {
+    if !(now.is_finite() && started.is_finite() && started.abs() > 1e-9) {
+        return None;
+    }
+    Some((now / started - 1.0) * 100.0)
+}
+
+fn fmt_opt_f64_money(v: Option<f64>) -> String {
+    v.filter(|x| x.is_finite())
+        .map(|x| format!("${x:.2}"))
+        .unwrap_or_else(|| "—".to_string())
+}
+
+fn fmt_opt_f64_4dp(v: Option<f64>) -> String {
+    v.filter(|x| x.is_finite())
+        .map(|x| format!("{x:.4}"))
+        .unwrap_or_else(|| "—".to_string())
+}
+
+fn fmt_opt_u64_ms(v: Option<u64>) -> String {
+    v.map(|ms| format!("{ms}ms")).unwrap_or_else(|| "—".to_string())
+}
+
+fn render_header(area: Rect, f: &mut Frame<'_>, s: &StatusSnapshot) {
+    let (ends, ends_color) = countdown_label(s.time_left_s);
+    let conn = conn_color(s.spot_age_ms, s.ask_age_ms);
+    let paper = if s.paper { "[PAPER] " } else { "" };
+    let pnl = s
+        .pnl_session_pusd
+        .filter(|v| v.is_finite())
+        .map(|p| {
+            if p >= 0.0 {
+                (format!("+${p:.2}"), Color::Green)
+            } else {
+                (format!("-${:.2}", -p), Color::Red)
+            }
+        })
+        .unwrap_or(("—".to_string(), Color::Gray));
+
+    let line = Line::from(vec![
+        Span::raw(paper),
+        Span::styled(format!("[{}] ", s.coin), Style::default().fg(Color::Cyan)),
+        Span::raw("["),
+        Span::styled("CONN", Style::default().fg(conn)),
+        Span::raw("] | "),
+        Span::raw(format!("State: {} | ", s.state.to_uppercase())),
+        Span::raw("Ends: "),
+        Span::styled(ends, Style::default().fg(ends_color)),
+        Span::raw(" | PnL: "),
+        Span::styled(pnl.0, Style::default().fg(pnl.1)),
+        Span::raw(format!(
+            " | Pos: {}/{} | Open: {} Close: {}",
+            s.buy_count, s.max_buys_for_market, s.trades_opened_session, s.trades_closed_session
+        )),
+    ]);
+
+    f.render_widget(
+        Paragraph::new(vec![line])
+            .alignment(Alignment::Left)
+            .wrap(Wrap { trim: true }),
+        area,
+    );
+}
+
+fn block(title: &str) -> Block<'static> {
+    Block::default()
+        .borders(Borders::ALL)
+        .title(title.to_string())
+}
+
+fn render_account_risk(area: Rect, f: &mut Frame<'_>, s: &StatusSnapshot) {
+    let br = s.available_for_kill_check_pusd;
+    let pct = pct_change(br, s.session_started_bankroll_pusd)
+        .map(|p| format!("{p:+.1}%"))
+        .unwrap_or_else(|| "—".to_string());
+    let (badge, badge_color) = kill_badge(br);
+
+    let lines = vec![
+        Line::from(format!("Bankroll : ${br:.2} ({pct})")),
+        Line::from(format!(
+            "Balances : Free ${:.2} | Lock ${:.2}",
+            s.free_balance_pusd, s.locked_balance_pusd
+        )),
+        Line::from(vec![
+            Span::raw("Kill Sw  : ["),
+            Span::styled(badge, Style::default().fg(badge_color)),
+            Span::raw(format!("] (avail ${br:.2})")),
+        ]),
+    ];
+
+    f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: true }).block(block("ACCOUNT & RISK")), area);
+}
+
+fn render_market_overview(area: Rect, f: &mut Frame<'_>, s: &StatusSnapshot) {
+    let slug = s.market_slug.clone().unwrap_or_else(|| "—".to_string());
+    let open = fmt_opt_f64_money(s.binance_candle_open);
+    let last = fmt_opt_f64_money(s.binance_price);
+    let bucket = s
+        .binance_kline_start_ms
+        .and_then(format_bucket_countdown)
+        .unwrap_or_else(|| "—".to_string());
+
+    let now_ms = wall_now_ms();
+    let trade_age_s = s
+        .last_trade_wall_ms
+        .map(|t| (now_ms.saturating_sub(t)) as f64 / 1000.0);
+    let kline_age_s = s
+        .last_kline_wall_ms
+        .map(|t| (now_ms.saturating_sub(t)) as f64 / 1000.0);
+
+    let feed_seg = |label: &str, age_s: Option<f64>| -> Line<'static> {
+        match age_s {
+            None => Line::from(vec![
+                Span::raw(label.to_string()),
+                Span::raw(" ["),
+                Span::styled("X", Style::default().fg(Color::Red)),
+                Span::raw(" —]"),
+            ]),
+            Some(a) if a < 2.0 => Line::from(vec![
+                Span::raw(label.to_string()),
+                Span::raw(" ["),
+                Span::styled(format!("^ {:.1}s", a), Style::default().fg(Color::Green)),
+                Span::raw("]"),
+            ]),
+            Some(a) => Line::from(vec![
+                Span::raw(label.to_string()),
+                Span::raw(" ["),
+                Span::styled(format!("X {:.1}s", a), Style::default().fg(Color::Red)),
+                Span::raw("]"),
+            ]),
         }
-    }
-}
-
-/// Format countdown with simple coloring based on remaining time.
-fn format_countdown(minutes: i64, seconds: i64) -> String {
-    use colors::*;
-
-    if minutes < 0 {
-        return "--:--".to_string();
-    }
-    let total_secs = minutes * 60 + seconds;
-    if total_secs <= 0 {
-        return format!("{RED}ENDED{RESET}");
-    }
-
-    let color = if total_secs <= 60 {
-        RED
-    } else if total_secs <= 180 {
-        YELLOW
-    } else {
-        GREEN
     };
 
-    format!("{color}{minutes:02}:{seconds:02}{RESET}")
+    let lines = vec![
+        Line::from("Market : —"),
+        Line::from(format!("Slug   : {slug}")),
+        Line::from(format!("Binance: Open {open} | Last {last}")),
+        Line::from(format!("Bucket : Closes in {bucket}")),
+        Line::from(vec![
+            Span::raw("Feeds  : "),
+            Span::raw(feed_seg("trade_ws", trade_age_s).to_string()),
+            Span::raw(" | "),
+            Span::raw(feed_seg("kline_15m", kline_age_s).to_string()),
+        ]),
+    ];
+
+    f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: true }).block(block("MARKET & EXCHANGE OVERVIEW")), area);
 }
 
-// --- Layout (wireframe): outer width, box drawing, truncation ---
+fn render_algo_gates(area: Rect, f: &mut Frame<'_>, s: &StatusSnapshot) {
+    let drift = s.drift_bps_raw.map(|d| format!("{d:+.2}bps")).unwrap_or_else(|| "—".to_string());
+    let tau = s.time_left_s.map(|t| format!("{t}s")).unwrap_or_else(|| "—".to_string());
+    let fair = fmt_opt_f64_4dp(s.fair_price);
+    let edge = s.fair_edge.map(|e| format!("{e:+.4}")).unwrap_or_else(|| "—".to_string());
 
-fn outer_width() -> usize {
-    std::env::var("COLUMNS")
-        .ok()
-        .and_then(|s| s.parse().ok())
-        .filter(|&w| w >= 60)
-        .unwrap_or(96)
-}
-
-fn rule(w: usize) -> String {
-    use colors::*;
-    format!("{BOLD}{}{RESET}", "=".repeat(w))
-}
-
-/// Strip ANSI escapes for measuring/truncating visible width.
-fn strip_ansi(s: &str) -> String {
-    let mut out = String::new();
-    let mut it = s.chars().peekable();
-    while let Some(c) = it.next() {
-        if c == '\x1b' && it.peek() == Some(&'[') {
-            it.next();
-            for x in it.by_ref() {
-                if x == 'm' {
-                    break;
-                }
-            }
+    let gate = |ok: bool| -> Span<'static> {
+        if ok {
+            Span::styled("OK", Style::default().fg(Color::Green))
         } else {
-            out.push(c);
+            Span::styled("NO", Style::default().fg(Color::Red))
         }
-    }
-    out
+    };
+
+    let reason = s.gate_fail_reason.clone().unwrap_or_else(|| "—".to_string());
+
+    let lines = vec![
+        Line::from(format!(
+            "Signal: Drift {drift} | Tau {tau} | Fair {fair} | Edge {edge} (ref_floor {:.2})",
+            s.edge_floor
+        )),
+        Line::from(vec![
+            Span::raw("Gates : Drift["),
+            gate(s.drift_ok),
+            Span::raw("] | Time["),
+            gate(s.time_ok),
+            Span::raw("] | Price["),
+            gate(s.price_ok),
+            Span::raw("] | Data["),
+            gate(s.data_ok),
+            Span::raw("]  >> FAIL REASON: "),
+            Span::raw(reason),
+        ]),
+        Line::from(format!(
+            "Fresh : spot_age {} | ask_age {} | best_ask(up/down) {}/{}",
+            fmt_opt_u64_ms(s.spot_age_ms),
+            fmt_opt_u64_ms(s.ask_age_ms),
+            fmt_opt_f64_4dp(s.up_ask),
+            fmt_opt_f64_4dp(s.down_ask),
+        )),
+    ];
+
+    f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: true }).block(block("ALGORITHM SIGNALS & GATES")), area);
 }
 
-fn truncate_visible(s: &str, max_chars: usize) -> String {
-    let plain = strip_ansi(s);
-    let n = plain.chars().count();
-    if n <= max_chars {
-        return s.to_string();
-    }
-    plain.chars().take(max_chars.saturating_sub(1)).chain(std::iter::once('…')).collect()
-}
+fn render_order_book(area: Rect, f: &mut Frame<'_>, s: &StatusSnapshot) {
+    let mut rows: Vec<Row> = Vec::new();
 
-/// `┌─ title ───────┐` total width `total` (including corners).
-fn box_top_title(total: usize, title: &str) -> String {
-    let inner = total.saturating_sub(2);
-    let mid = format!("─ {title} ─");
-    let mid_len = mid.chars().count();
-    let dashes = inner.saturating_sub(mid_len);
-    format!("┌{mid}{}┐", "─".repeat(dashes.max(1)))
-}
+    // Header row.
+    rows.push(Row::new(vec![
+        Cell::from(Span::styled("UP", Style::default().fg(Color::Green))),
+        Cell::from("Bid"),
+        Cell::from("Size"),
+        Cell::from("Ask"),
+        Cell::from("Size"),
+        Cell::from(Span::styled("│", Style::default().fg(Color::DarkGray))),
+        Cell::from(Span::styled("DOWN", Style::default().fg(Color::Red))),
+        Cell::from("Bid"),
+        Cell::from("Size"),
+        Cell::from("Ask"),
+        Cell::from("Size"),
+    ]).style(Style::default().fg(Color::Gray)));
 
-fn box_bottom(total: usize) -> String {
-    format!("└{}┘", "─".repeat(total.saturating_sub(2)))
-}
-
-/// Content width between `│ ` and ` │` for a box row of total width `box_total`.
-fn box_content_w(box_total: usize) -> usize {
-    box_total.saturating_sub(4)
-}
-
-fn box_line_inner(box_total: usize, text: &str) -> String {
-    let inner_w = box_content_w(box_total);
-    let t = truncate_visible(text, inner_w);
-    let plain = strip_ansi(&t);
-    let pad = inner_w.saturating_sub(plain.chars().count());
-    format!("│ {}{} │", t, " ".repeat(pad))
-}
-
-/// Two side-by-side boxes: `left_total` + `gap` + `right_total` + leading space = `outer`.
-fn render_account_market_row(
-    outer: usize,
-    left_total: usize,
-    right_total: usize,
-    left_lines: &[String],
-    right_lines: &[String],
-) -> Vec<String> {
-    let gap = outer.saturating_sub(1 + left_total + right_total);
-    let gap_ch = if gap > 0 { " ".repeat(gap) } else { " ".to_string() };
-
-    let n = left_lines.len().max(right_lines.len());
-    let mut out = Vec::new();
-
-    let top_l = box_top_title(left_total, "ACCOUNT & RISK");
-    let top_r = box_top_title(right_total, "MARKET & EXCHANGE OVERVIEW");
-    out.push(format!(" {}{}{}", top_l, gap_ch, top_r));
-
-    for i in 0..n {
-        let l = left_lines.get(i).map(|s| s.as_str()).unwrap_or("");
-        let r = right_lines.get(i).map(|s| s.as_str()).unwrap_or("");
-        out.push(format!(
-            " {}{}{}",
-            box_line_inner(left_total, l),
-            gap_ch,
-            box_line_inner(right_total, r)
-        ));
-    }
-
-    let bot_l = box_bottom(left_total);
-    let bot_r = box_bottom(right_total);
-    out.push(format!(" {}{}{}", bot_l, gap_ch, bot_r));
-    out
-}
-
-fn full_width_box_lines(outer: usize, title: &str, body: &[String]) -> Vec<String> {
-    let total = outer.saturating_sub(1);
-    let mut v = Vec::new();
-    v.push(format!(" {}", box_top_title(total, title)));
-    for line in body {
-        v.push(format!(" {}", box_line_inner(total, line)));
-    }
-    v.push(format!(" {}", box_bottom(total)));
-    v
-}
-
-fn display_state_upper(state: &str) -> String {
-    state.to_uppercase()
-}
-
-/// Start the TUI renderer task.
-///
-/// This loop wakes every ~150ms, reads the latest `StatusSnapshot`, and prints
-/// a full‑screen layout to stdout.
-pub async fn run_tui(status: SharedStatus, market_manager: Arc<MarketManager>) {
-    use colors::*;
-
-    let mut ticker = tokio::time::interval(Duration::from_millis(150));
-    let mut gate_reason_state: Option<(String, std::time::Instant)> = None;
-
-    loop {
-        ticker.tick().await;
-
-        let snapshot = { status.read().await.clone() };
-        let market = market_manager.current_market().await;
-
-        let (mins, secs) = market
-            .as_ref()
-            .map(|m| m.get_countdown())
-            .unwrap_or((-1, -1));
-        let countdown = format_countdown(mins, secs);
-
-        let w = outer_width();
-
-        let spot_age = snapshot.spot_age_ms;
-        let ask_age = snapshot.ask_age_ms;
-        let conn_color = {
-            let s = spot_age.unwrap_or(u64::MAX);
-            let a = ask_age.unwrap_or(u64::MAX);
-            if s >= 2_000 || a >= 2_000 {
-                RED
-            } else if s >= 1_000 || a >= 1_000 {
-                YELLOW
-            } else {
-                GREEN
-            }
-        };
-
-        let kill_avail = snapshot.available_for_kill_check_pusd;
-        let (kill_badge, kill_color, kill_bold) = if kill_avail <= 0.0 {
-            ("ARMED — TRADING HALTED", RED, true)
-        } else if kill_avail <= 5.0 {
-            ("WARN", YELLOW, false)
-        } else if kill_avail <= 10.0 {
-            ("OK", WHITE, false)
-        } else {
-            ("SAFE", GREEN, false)
-        };
-
-        let now_ms = wall_now_ms();
-        let trade_age_s = snapshot
-            .last_trade_wall_ms
-            .map(|t| (now_ms.saturating_sub(t)) as f64 / 1000.0);
-        let kline_age_s = snapshot
-            .last_kline_wall_ms
-            .map(|t| (now_ms.saturating_sub(t)) as f64 / 1000.0);
-
-        let mut lines: Vec<String> = Vec::new();
-
-        lines.push(rule(w));
-
-        if !snapshot.paper {
-            lines.push(format!(
-                "{YELLOW}[LIVE MODE]{RESET} Headline bankroll is InventoryTracker until on-chain wallet reconciliation lands."
-            ));
-            lines.push(
-                "            Provisional kline resolution + Gamma confirmation (~30s); verify vs Polymarket UI."
-                    .to_string(),
-            );
-        }
-
-        let paper_prefix = if snapshot.paper {
-            format!("{YELLOW}[PAPER]{RESET} ")
-        } else {
-            String::new()
-        };
-
-        let pnl_s = snapshot.pnl_session_pusd.unwrap_or(f64::NAN);
-        let started_br = snapshot.session_started_bankroll_pusd;
-        let pnl_fmt = if pnl_s.is_finite() {
-            format_pnl_session_colored(pnl_s, started_br)
-        } else {
-            "—".to_string()
-        };
-
-        let state_u = display_state_upper(&snapshot.state);
-        let mut header = String::new();
-        let _ = write!(
-            &mut header,
-            " {paper_prefix}{CYAN}[{}]{RESET} [[{conn_color}CONN{RESET}]] | State: {BOLD}{state_u}{RESET} | Ends: {countdown} | \
-             {BOLD}PnL:{RESET} {pnl_fmt} | Pos: {}/{} | Open: {} Close: {}",
-            snapshot.coin,
-            snapshot.buy_count,
-            snapshot.max_buys_for_market,
-            snapshot.trades_opened_session,
-            snapshot.trades_closed_session,
-        );
-        lines.push(header);
-        lines.push(rule(w));
-
-        // --- Row 2: account (left) + market (right) ---
-        let br = snapshot.available_for_kill_check_pusd;
-        let started = snapshot.session_started_bankroll_pusd.max(1e-9);
-        let pct = (br / started - 1.0) * 100.0;
-
-        let kill_kill = if kill_bold {
-            format!("{BOLD}{kill_color}[{kill_badge}]{RESET}")
-        } else {
-            format!("{kill_color}[{kill_badge}]{RESET}")
-        };
-        let left_body = vec![
-            format!("Bankroll : ${:.2} ({:+.1}%)", br, pct),
-            format!(
-                "Balances : Free ${:.2} | Lock ${:.2}",
-                snapshot.free_balance_pusd, snapshot.locked_balance_pusd
-            ),
-            format!(
-                "Kill Sw  : {kill_kill} (avail ${:.2})",
-                snapshot.available_for_kill_check_pusd
-            ),
-        ];
-
-        let open_str = snapshot
-            .binance_candle_open
-            .map(|p| format!("${:.2}", p))
-            .unwrap_or_else(|| "—".to_string());
-        let last_str = snapshot
-            .binance_price
-            .map(|p| format!("${:.2}", p))
-            .unwrap_or_else(|| "—".to_string());
-
-        let bucket_line = if let Some(ks) = snapshot.binance_kline_start_ms {
-            let cd = format_bucket_countdown(ks).unwrap_or_else(|| "?".to_string());
-            format!("Bucket : Closes in {cd}")
-        } else {
-            "Bucket : —".to_string()
-        };
-
-        let trade_seg = format_feed_segment("trade_ws", trade_age_s);
-        let kline_seg = format_feed_segment("kline_15m", kline_age_s);
-        let feeds_line = format!("Feeds  : {trade_seg} | {kline_seg}");
-
-        let mut right_body: Vec<String> = Vec::new();
-        if let Some(m) = &market {
-            right_body.push(format!(
-                "Market : {}",
-                truncate_visible(&m.question, 52)
-            ));
-            right_body.push(format!("Slug   : {}", truncate_visible(&m.slug, 52)));
-        } else {
-            right_body.push("Market : —".to_string());
-            right_body.push("Slug   : —".to_string());
-        }
-        right_body.push(format!(
-            "Binance: Open {}  | Last {}",
-            open_str, last_str
-        ));
-        right_body.push(bucket_line);
-        right_body.push(feeds_line);
-
-        // left_total + right_total + gap(1) + leading_space(1) = w  → left + right = w - 2
-        let pair_w = w.saturating_sub(2);
-        let left_total = 38usize.min(pair_w / 2);
-        let right_total = pair_w.saturating_sub(left_total);
-        lines.extend(render_account_market_row(
-            w,
-            left_total,
-            right_total,
-            &left_body,
-            &right_body,
-        ));
-
-        // --- ALGORITHM ---
-        let fmt_age = |age: Option<u64>| -> String {
-            let Some(ms) = age else {
-                return format!("{RED}—{RESET}");
-            };
-            let c = if ms < 1_000 {
-                GREEN
-            } else if ms < 2_000 {
-                YELLOW
-            } else {
-                RED
-            };
-            format!("{c}{ms}ms{RESET}")
-        };
-
-        let drift_str = snapshot
-            .drift_bps_raw
-            .map(|d| format!("{:+.2}bps", d))
-            .unwrap_or_else(|| "--".to_string());
-        let time_left_str = snapshot
-            .time_left_s
-            .map(|t| format!("{}s", t))
-            .unwrap_or_else(|| "--".to_string());
-
-        let up_ask_str = snapshot
-            .up_ask
-            .map(|p| format!("{:.4}", p))
-            .unwrap_or_else(|| "—".to_string());
-        let down_ask_str = snapshot
-            .down_ask
-            .map(|p| format!("{:.4}", p))
-            .unwrap_or_else(|| "—".to_string());
-
-        let fair_str = snapshot
-            .fair_price
-            .map(|p| format!("{:.4}", p))
-            .unwrap_or_else(|| "--".to_string());
-        let edge_str = snapshot
-            .fair_edge
-            .map(|e| format!("{:+.4}", e))
-            .unwrap_or_else(|| "--".to_string());
-
-        let gate_drift = if snapshot.drift_ok {
-            format!("{GREEN}OK{RESET}")
-        } else {
-            format!("{RED}NO{RESET}")
-        };
-        let gate_time = if snapshot.time_ok {
-            format!("{GREEN}OK{RESET}")
-        } else {
-            format!("{RED}NO{RESET}")
-        };
-        let gate_price = if snapshot.price_ok {
-            format!("{GREEN}OK{RESET}")
-        } else {
-            format!("{RED}NO{RESET}")
-        };
-        let gate_data = if snapshot.data_ok {
-            format!("{GREEN}OK{RESET}")
-        } else {
-            format!("{RED}NO{RESET}")
-        };
-
-        let reason = snapshot.gate_fail_reason.clone().unwrap_or_else(|| "—".to_string());
-        let now = std::time::Instant::now();
-        let dim_reason = match &mut gate_reason_state {
-            Some((prev, since)) if *prev == reason => {
-                now.duration_since(*since) > Duration::from_secs(10)
-            }
-            Some((prev, since)) => {
-                *prev = reason.clone();
-                *since = now;
-                false
-            }
-            None => {
-                gate_reason_state = Some((reason.clone(), now));
-                false
-            }
-        };
-
-        let fail_suffix = if reason != "—" {
-            let r = if dim_reason {
-                format!("{DIM}{reason}{RESET}")
-            } else {
-                reason.clone()
-            };
-            format!("  >> FAIL REASON: {r}")
-        } else {
-            String::new()
-        };
-
-        let sig_line = format!(
-            "Signal: Drift {drift} | Tau {tau} | Fair {fair} | Edge {edge} (ref_floor {floor:.2})",
-            drift = drift_str,
-            tau = time_left_str,
-            fair = fair_str,
-            edge = edge_str,
-            floor = snapshot.edge_floor,
-        );
-        let gates_line = format!(
-            "Gates : Drift[{gate_drift}] | Time[{gate_time}] | Price[{gate_price}] | Data[{gate_data}]{fail_suffix}",
-        );
-        let fresh_line = format!(
-            "Fresh : spot_age {} | ask_age {} | best_ask(up/down) {GREEN}{up}{RESET}/{RED}{down}{RESET}",
-            fmt_age(snapshot.spot_age_ms),
-            fmt_age(snapshot.ask_age_ms),
-            up = up_ask_str,
-            down = down_ask_str,
-        );
-
-        lines.extend(full_width_box_lines(
-            w,
-            "ALGORITHM SIGNALS & GATES",
-            &[sig_line, gates_line, fresh_line],
-        ));
-
-        // --- ORDER BOOK ---
-        lines.extend(render_order_book_panel(w, &snapshot));
-
-        // --- RECENT EVENTS ---
-        let ev_body: Vec<String> = if snapshot.recent_events.is_empty() {
-            vec!["(no events)".to_string()]
-        } else {
-            snapshot
-                .recent_events
-                .iter()
-                .rev()
-                .take(20)
-                .rev()
-                .map(|line| truncate_visible(line, w.saturating_sub(6)))
-                .collect()
-        };
-        lines.extend(full_width_box_lines(w, "RECENT EVENTS", &ev_body));
-
-        lines.push(format!("{DIM}Press Ctrl+C to exit{RESET}"));
-
-        let output = format!("\x1b[H\x1b[J{}", lines.join("\n"));
-        println!("{output}");
-    }
-}
-
-fn render_order_book_panel(w: usize, snapshot: &StatusSnapshot) -> Vec<String> {
-    use colors::*;
-
-    let total = w.saturating_sub(1);
-    let inner_content = box_content_w(total);
-    let sep_col = " │ ";
-    let sep_w = strip_ansi(sep_col).chars().count();
-
-    let mut out = Vec::new();
-    out.push(format!(" {}", box_top_title(total, "ORDER BOOK (MARKET DEPTH)")));
-
-    let up_title = format!("{GREEN}[ UP CONTRACT ]{RESET}");
-    let down_title = format!("{RED}[ DOWN CONTRACT ]{RESET}");
-    let row1 = format_two_halves(inner_content, sep_col, &up_title, &down_title);
-    out.push(format!(" {}", box_line_inner(total, &row1)));
-
-    let hdr_l = "    Bid     Size  |   Ask     Size";
-    let hdr_r = "    Bid     Size  |   Ask     Size";
-    let row2 = format_two_halves_plain(inner_content, sep_col, hdr_l, hdr_r);
-    out.push(format!(" {}", box_line_inner(total, &row2)));
-
-    let col_budget = (inner_content.saturating_sub(sep_w)) / 2;
-    let rule_half = format!("{:-^1$}", "", col_budget.saturating_sub(2).max(3));
-    let row3 = format_two_halves_plain(inner_content, sep_col, &rule_half, &rule_half);
-    out.push(format!(" {}", box_line_inner(total, &row3)));
-
-    let depth = 5usize;
-    for i in 0..depth {
-        let up_bid = snapshot
+    for i in 0..5 {
+        let (ubp, ubs) = s
             .up
             .bids
             .get(i)
-            .map(|(p, s)| format!("{:>9.4} {:>9.1}", p, s))
-            .unwrap_or_else(|| format!("{:>9} {:>9}", "--", "--"));
-        let up_ask = snapshot
+            .map(|(p, sz)| (format!("{p:.4}"), format!("{sz:.1}")))
+            .unwrap_or_else(|| ("--".to_string(), "--".to_string()));
+        let (uap, uas) = s
             .up
             .asks
             .get(i)
-            .map(|(p, s)| format!("{:>9.4} {:>9.1}", p, s))
-            .unwrap_or_else(|| format!("{:>9} {:>9}", "--", "--"));
-        let down_bid = snapshot
+            .map(|(p, sz)| (format!("{p:.4}"), format!("{sz:.1}")))
+            .unwrap_or_else(|| ("--".to_string(), "--".to_string()));
+        let (dbp, dbs) = s
             .down
             .bids
             .get(i)
-            .map(|(p, s)| format!("{:>9.4} {:>9.1}", p, s))
-            .unwrap_or_else(|| format!("{:>9} {:>9}", "--", "--"));
-        let down_ask = snapshot
+            .map(|(p, sz)| (format!("{p:.4}"), format!("{sz:.1}")))
+            .unwrap_or_else(|| ("--".to_string(), "--".to_string()));
+        let (dap, das) = s
             .down
             .asks
             .get(i)
-            .map(|(p, s)| format!("{:>9.4} {:>9.1}", p, s))
-            .unwrap_or_else(|| format!("{:>9} {:>9}", "--", "--"));
+            .map(|(p, sz)| (format!("{p:.4}"), format!("{sz:.1}")))
+            .unwrap_or_else(|| ("--".to_string(), "--".to_string()));
 
-        let cell_l = format!("{up_bid} | {up_ask}");
-        let cell_r = format!("{down_bid} | {down_ask}");
-        let row = format_two_halves_plain(inner_content, sep_col, &cell_l, &cell_r);
-        out.push(format!(" {}", box_line_inner(total, &row)));
+        rows.push(Row::new(vec![
+            Cell::from(""),
+            Cell::from(ubp),
+            Cell::from(ubs),
+            Cell::from(uap),
+            Cell::from(uas),
+            Cell::from(Span::styled("│", Style::default().fg(Color::DarkGray))),
+            Cell::from(""),
+            Cell::from(dbp),
+            Cell::from(dbs),
+            Cell::from(dap),
+            Cell::from(das),
+        ]));
     }
 
-    let rule2 = format_two_halves_plain(inner_content, sep_col, &rule_half, &rule_half);
-    out.push(format!(" {}", box_line_inner(total, &rule2)));
+    rows.push(Row::new(vec![
+        Cell::from(""),
+        Cell::from(Span::styled(
+            format!("Mid {:.4}", s.up.mid),
+            Style::default().fg(Color::Green),
+        )),
+        Cell::from(""),
+        Cell::from(format!("Spr {:.4}", s.up.spread)),
+        Cell::from(""),
+        Cell::from(Span::styled("│", Style::default().fg(Color::DarkGray))),
+        Cell::from(""),
+        Cell::from(Span::styled(
+            format!("Mid {:.4}", s.down.mid),
+            Style::default().fg(Color::Red),
+        )),
+        Cell::from(""),
+        Cell::from(format!("Spr {:.4}", s.down.spread)),
+        Cell::from(""),
+    ]).style(Style::default().fg(Color::Gray)));
 
-    let mid_l = format!(
-        "Mid: {GREEN}{:.4}{RESET} | Spread: {:.4}",
-        snapshot.up.mid, snapshot.up.spread
-    );
-    let mid_r = format!(
-        "Mid: {RED}{:.4}{RESET} | Spread: {:.4}",
-        snapshot.down.mid, snapshot.down.spread
-    );
-    let row_mid = format_two_halves(inner_content, sep_col, &mid_l, &mid_r);
-    out.push(format!(" {}", box_line_inner(total, &row_mid)));
+    let widths = [
+        Constraint::Length(2),
+        Constraint::Length(8),
+        Constraint::Length(8),
+        Constraint::Length(8),
+        Constraint::Length(8),
+        Constraint::Length(1),
+        Constraint::Length(2),
+        Constraint::Length(8),
+        Constraint::Length(8),
+        Constraint::Length(8),
+        Constraint::Length(8),
+    ];
 
-    out.push(format!(" {}", box_bottom(total)));
-    out
+    let t = Table::new(rows, widths)
+        .block(block("ORDER BOOK (MARKET DEPTH)"))
+        .column_spacing(1);
+    f.render_widget(t, area);
 }
 
-/// Pad/truncate each half; join with separator; total ≈ `inner` visible width.
-fn format_two_halves(inner: usize, sep: &str, left: &str, right: &str) -> String {
-    format_two_halves_impl(inner, sep, left, right, true)
+fn render_recent_events(area: Rect, f: &mut Frame<'_>, s: &StatusSnapshot) {
+    let items: Vec<ListItem> = if s.recent_events.is_empty() {
+        vec![ListItem::new(Line::from("(no events)"))]
+    } else {
+        s.recent_events
+            .iter()
+            .rev()
+            .take(12)
+            .rev()
+            .map(|x| ListItem::new(Line::from(x.clone())))
+            .collect()
+    };
+    f.render_widget(List::new(items).block(block("RECENT EVENTS")), area);
 }
 
-fn format_two_halves_plain(inner: usize, sep: &str, left: &str, right: &str) -> String {
-    format_two_halves_impl(inner, sep, left, right, false)
+fn render_metrics_and_graphs(area: Rect, f: &mut Frame<'_>, s: &StatusSnapshot, h: &UiHistory) {
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Length(7), Constraint::Min(0)])
+        .split(area);
+
+    // Metrics.
+    let ev = s.fair_edge;
+    let ev_line = match ev {
+        Some(v) if v.is_finite() => Line::from(vec![
+            Span::styled("CURRENT EV / $: ", Style::default().fg(Color::White)),
+            Span::styled(format!("{v:+.4}"), Style::default().fg(if v >= 0.0 { Color::Green } else { Color::Red })),
+        ]),
+        _ => Line::from("CURRENT EV / $: —"),
+    };
+    let metrics = Paragraph::new(vec![
+        Line::from(""),
+        ev_line,
+        Line::from("WIN RATE (Sess)  : —"),
+        Line::from("AVG EDGE CAPTURE : —"),
+        Line::from(""),
+    ])
+    .block(block("STRATEGY METRICS & LIVE GRAPHS"))
+    .wrap(Wrap { trim: true });
+    f.render_widget(metrics, chunks[0]);
+
+    // Graphs: split into two panels.
+    let graphs = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
+        .split(chunks[1]);
+
+    let pnl_title = match (h.pnl.min, h.pnl.max) {
+        (Some(mi), Some(ma)) => format!("PnL CURVE (Session)  [{mi:.2}..{ma:.2}]"),
+        _ => "PnL CURVE (Session)".to_string(),
+    };
+    let drift_title = match (h.drift_bps.min, h.drift_bps.max) {
+        (Some(mi), Some(ma)) => format!("DRIFT VELOCITY (bps)  [{mi:+.2}..{ma:+.2}]"),
+        _ => "DRIFT VELOCITY (bps)".to_string(),
+    };
+
+    let pnl = Sparkline::default()
+        .block(block(&pnl_title))
+        .data(&h.pnl.values)
+        .style(Style::default().fg(Color::Green))
+        .max(h.pnl.values.iter().copied().max().unwrap_or(1));
+    f.render_widget(pnl, graphs[0]);
+
+    let drift = Sparkline::default()
+        .block(block(&drift_title))
+        .data(&h.drift_bps.values)
+        .style(Style::default().fg(Color::Cyan))
+        .max(h.drift_bps.values.iter().copied().max().unwrap_or(1));
+    f.render_widget(drift, graphs[1]);
 }
 
-fn format_two_halves_impl(
-    inner: usize,
-    sep: &str,
-    left: &str,
-    right: &str,
-    _ansi_pad: bool,
-) -> String {
-    let sep_w = strip_ansi(sep).chars().count();
-    let budget_each = inner.saturating_sub(sep_w) / 2;
-    let left_vis = truncate_visible(left, budget_each);
-    let right_vis = truncate_visible(right, budget_each);
-    let pl = strip_ansi(&left_vis).chars().count();
-    let pr = strip_ansi(&right_vis).chars().count();
-    let pad_l = budget_each.saturating_sub(pl);
-    let pad_r = budget_each.saturating_sub(pr);
-    format!(
-        "{}{}{}{}{}",
-        left_vis,
-        " ".repeat(pad_l),
-        sep,
-        right_vis,
-        " ".repeat(pad_r)
-    )
-}
+pub fn ui(f: &mut Frame<'_>, s: &StatusSnapshot, h: &UiHistory) {
+    let root = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(2),
+            Constraint::Length(7),
+            Constraint::Length(5),
+            Constraint::Min(0),
+        ])
+        .split(f.area());
 
-#[cfg(test)]
-mod tests {
-    use super::*;
+    render_header(root[0], f, s);
 
-    #[test]
-    fn box_top_title_width() {
-        let s = box_top_title(38, "ACCOUNT & RISK");
-        assert_eq!(s.chars().count(), 38);
-    }
+    // Top row: 30/70.
+    let top = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([Constraint::Percentage(30), Constraint::Percentage(70)])
+        .split(root[1]);
+    render_account_risk(top[0], f, s);
+    render_market_overview(top[1], f, s);
 
-    #[test]
-    fn rule_respects_width() {
-        let r = rule(96);
-        assert!(r.contains(&"=".repeat(96)));
-    }
+    render_algo_gates(root[2], f, s);
+
+    // Bottom: 60/40 split.
+    let bottom = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([Constraint::Percentage(60), Constraint::Percentage(40)])
+        .split(root[3]);
+
+    let left = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Percentage(55), Constraint::Percentage(45)])
+        .split(bottom[0]);
+    render_order_book(left[0], f, s);
+    render_recent_events(left[1], f, s);
+
+    render_metrics_and_graphs(bottom[1], f, s, h);
 }

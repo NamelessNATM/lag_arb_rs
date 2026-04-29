@@ -12,7 +12,6 @@ use lag_arb_rs::bootstrap;
 use lag_arb_rs::config::{Config, ConfigError};
 use lag_arb_rs::polymarket::{ClobClient, LiveClob, MarketDuration};
 use lag_arb_rs::strategy::LagArbStrategy;
-use lag_arb_rs::tui::{run_tui, SharedStatus, StatusSnapshot};
 
 #[derive(Parser, Debug)]
 #[command(name = "lag_arb_rs")]
@@ -143,12 +142,6 @@ async fn main() -> Result<()> {
 
     let (spot_rx, closed_kline_rx) = bootstrap::spawn_binance_spot_snapshots(&config.coin);
 
-    let status: SharedStatus = Arc::new(tokio::sync::RwLock::new(StatusSnapshot {
-        coin: config.coin.clone(),
-        paper: config.paper,
-        ..StatusSnapshot::default()
-    }));
-
     let mut strategy = match LagArbStrategy::new(
         config,
         manager.clone(),
@@ -156,7 +149,6 @@ async fn main() -> Result<()> {
         live_clob,
         spot_rx,
         closed_kline_rx,
-        status.clone(),
     ) {
         Ok(s) => s,
         Err(e) => {
@@ -166,14 +158,6 @@ async fn main() -> Result<()> {
     };
 
     strategy.bootstrap_binance_resolution_backfill().await;
-
-    let tui_handle = {
-        let status_clone = status.clone();
-        let manager_clone = manager.clone();
-        tokio::spawn(async move {
-            run_tui(status_clone, manager_clone).await;
-        })
-    };
 
     println!("\nStarting lag-arb strategy. Press Ctrl+C to stop.");
 
@@ -193,7 +177,6 @@ async fn main() -> Result<()> {
     }
 
     strategy.shutdown();
-    tui_handle.abort();
 
     let stats = &strategy.stats;
     let win_rate = if stats.trades_closed == 0 {

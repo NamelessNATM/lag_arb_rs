@@ -1,12 +1,135 @@
 {
   "version": 2,
   "v1": {
-    "free_pusd": 147.1275000000001,
+    "free_pusd": 92.17940000000011,
     "locked_pusd": 0.0,
     "winning_value_pending_redemption_pusd": 0.0,
-    "realized_pnl_pusd": 47.127499999999976,
-    "held_lots": [],
-    "buy_counts": {},
+    "realized_pnl_pusd": 31.430799999999977,
+    "held_lots": [
+      {
+        "market_slug": "btc-updown-15m-1777473000",
+        "side": "Up",
+        "token_id": "106811349198961082824137343239954218514460426613922002147318621711684172833218",
+        "entry_price": 0.62,
+        "net_shares": 5.0001,
+        "fee_shares": 0.0531,
+        "cost_basis_pusd": 3.1330000000000005,
+        "bought_at_ms": 1777473584187
+      },
+      {
+        "market_slug": "btc-updown-15m-1777473000",
+        "side": "Up",
+        "token_id": "106811349198961082824137343239954218514460426613922002147318621711684172833218",
+        "entry_price": 0.63,
+        "net_shares": 5.0001,
+        "fee_shares": 0.0534,
+        "cost_basis_pusd": 3.1837,
+        "bought_at_ms": 1777473585064
+      },
+      {
+        "market_slug": "btc-updown-15m-1777473000",
+        "side": "Up",
+        "token_id": "106811349198961082824137343239954218514460426613922002147318621711684172833218",
+        "entry_price": 0.63,
+        "net_shares": 5.0001,
+        "fee_shares": 0.0534,
+        "cost_basis_pusd": 3.1837,
+        "bought_at_ms": 1777473585198
+      },
+      {
+        "market_slug": "btc-updown-15m-1777473000",
+        "side": "Up",
+        "token_id": "106811349198961082824137343239954218514460426613922002147318621711684172833218",
+        "entry_price": 0.63,
+        "net_shares": 5.0001,
+        "fee_shares": 0.0534,
+        "cost_basis_pusd": 3.1837,
+        "bought_at_ms": 1777473585199
+      },
+      {
+        "market_slug": "btc-updown-15m-1777473000",
+        "side": "Up",
+        "token_id": "106811349198961082824137343239954218514460426613922002147318621711684172833218",
+        "entry_price": 0.63,
+        "net_shares": 5.0001,
+        "fee_shares": 0.0534,
+        "cost_basis_pusd": 3.1837,
+        "bought_at_ms": 1777473585199
+      },
+      {
+        "market_slug": "btc-updown-15m-1777473000",
+        "side": "Up",
+        "token_id": "106811349198961082824137343239954218514460426613922002147318621711684172833218",
+        "entry_price": 0.64,
+        "net_shares": 5.0001,
+        "fee_shares": 0.0537,
+        "cost_basis_pusd": 3.2344,
+        "bought_at_ms": 1777473585295
+      },
+      {
+        "market_slug": "btc-updown-15m-1777473000",
+        "side": "Up",
+        "token_id": "106811349198961082824137343239954218514460426613922002147318621711684172833218",
+        "entry_price": 0.63,
+        "net_shares": 5.0001,
+        "fee_shares": 0.0534,
+        "cost_basis_pusd": 3.1837,
+        "bought_at_ms": 1777473585307
+      },
+      {
+        "market_slug": "btc-updown-15m-1777473000",
+        "side": "Up",
+        "token_id": "106811349198961082824137343239954218514460426613922002147318621711684172833218",
+        "entry_price": 0.63,
+        "net_shares": 5.0001,
+        "fee_shares": 0.0534,
+        "cost_basis_pusd": 3.1837,
+        "bought_at_ms": 1777473586031
+      },
+      {
+        "market_slug": "btc-updown-15m-1777473000",
+        "side": "Up",
+        "token_id": "106811349198961082824137343239954218514460426613922002147318621711684172833218",
+        "entry_price": 0.64,
+        "net_shares": 5.0001,
+        "fee_shares": 0.0537,
+        "cost_basis_pusd": 3.2344,
+        "bought_at_ms": 1777473591911
+      },
+      {
+        "market_slug": "btc-updown-15m-1777473000",
+        "side": "Up",
+        "token_id": "106811349198961082824137343239954218514460426613922002147318621711684172833218",
+        "entry_price": 0.64,
+        "net_shares": 5.0001,
+        "fee_shares": 0.0537,
+        "cost_basis_pusd": 3.2344,
+        "bought_at_ms": 1777473598824
+      },
+      {
+        "market_slug": "btc-updown-15m-1777473000",
+        "side": "Up",
+        "token_id": "106811349198961082824137343239954218514460426613922002147318621711684172833218",
+        "entry_price": 0.59,
+        "net_shares": 5.0001,
+        "fee_shares": 0.0519,
+        "cost_basis_pusd": 2.9807,
+        "bought_at_ms": 1777473650064
+      },
+      {
+        "market_slug": "btc-updown-15m-1777473000",
+        "side": "Down",
+        "token_id": "25972451376384729445515364352120166739279944678135521481800771537860960893701",
+        "entry_price": 0.86,
+        "net_shares": 5.0,
+        "fee_shares": 0.0376,
+        "cost_basis_pusd": 4.3323,
+        "bought_at_ms": 1777473715371
+      }
+    ],
+    "buy_counts": {
+      "btc-updown-15m-1777473000": 12
+    },
     "pending_redemptions": [],
     "pending_binance_resolution": []
   }
