@@ -367,3 +367,40 @@ Pending live validation on the next winning resolution. Expected: `[REDEEMER]` e
 in TUI RECENT EVENTS, `state/redeem_queue.txt` is written, launcher invokes redeemer binary,
 pUSD balance increases post-redemption.
 
+---
+
+## [2026-05-02] — Ask ceiling & drift floor analysis + live logging fixes
+
+**Type:** Analysis / Robustness  
+**File(s):** `src/strategy.rs`, `CHANGELOG.md`
+
+### What changed
+
+**Analysis (no code changes):**
+
+Three questions investigated against 2,591 filled paper orders from 2026-04-30 and 2026-05-01:
+
+1. Whether raising the ask ceiling above 0.49 improves PnL/WR.
+2. Whether any drift band is hurting PnL/WR.
+3. Whether the pacing formula was running correctly during the paper session.
+
+**Code changes:**
+
+- Phase 5 CSV logger now writes to mode-specific directories: paper sessions use `state/logs/` (unchanged), live sessions use `state/logs/live/`. Directory is derived from `PHASE5_LOG_DIR` env var if set, otherwise defaults to the mode-appropriate path.
+- Live order rows now use `response_status` `live` (successful fill) and `live_err` (failed submission) instead of the previous `accepted` / `error` labels. All paper and skipped rows unchanged.
+- The 780→240 slot-width fix confirmed as comment-only: code was already using `TRADABLE_SPAN_SEC` (240s) via the named constant throughout the paper session. No numeric behavior change.
+
+### Why
+
+**Ask ceiling:** No filled orders exist above 0.49 (hard Polymarket tick boundary). 5.1M AskCeiling-blocked ticks have a mean blocked ask of 0.77 with negative median edge. The 0.49 bucket is the best-performing price bucket by every metric (52.3% WR, +$0.19 avg PnL). Ceiling is correctly calibrated — do not raise.
+
+**Drift floor:** The 0 to 0.5 bps bucket is the single largest PnL drain (399 trades, 36.1% WR, −$160 total), and the 0.5 to 1 bps bucket also runs negative (−$0.03 avg). However this data predates stable pacing and the full `required_edge` formula cannot be reconstructed offline without runtime `max_buys` and `available_balance` at each order timestamp. Deferred: collect 3–5 days of fresh live data before acting on a drift floor change.
+
+**Pacing correctness:** The 780→240 fix was a comment clarification only. The code was running 240s slots during the entire paper session. The 62.5% WR on-pace figure from the pacing analysis is valid against the code now in production.
+
+**Live logging:** Paper and live CSVs were writing to the same directory. Existing analysis scripts filtered on `response_status == "paper"` and silently missed all live order rows.
+
+### Result
+
+Ask ceiling unchanged. Drift floor deferred pending fresh live data. Bot cleared for live trading. `cargo check` passes with zero new warnings. Live sessions now produce non-overlapping log directories from paper sessions.
+

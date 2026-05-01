@@ -408,7 +408,13 @@ impl LagArbStrategy {
         let session_start_kill_check_pusd = inv.available_for_kill_check();
         let session_start_realized_pnl_pusd = inv.realized_pnl_pusd();
 
-        let phase5_dir = std::env::var("PHASE5_LOG_DIR").unwrap_or_else(|_| "state/logs".to_string());
+        let phase5_dir = std::env::var("PHASE5_LOG_DIR").unwrap_or_else(|_| {
+            if config.paper {
+                "state/logs".to_string()
+            } else {
+                "state/logs/live".to_string()
+            }
+        });
         let phase5_base = std::path::PathBuf::from(&phase5_dir);
         let phase5 = Some(Phase5CsvLogger::new(phase5_base.clone()));
         let resolution_audit = Some(ResolutionAuditLogger::new(&phase5_base));
@@ -1753,7 +1759,7 @@ impl LagArbStrategy {
                     levels_consumed: None,
                     size_shares: shares,
                     latency_submit_to_ack_ms: Some(ack_ms),
-                    response_status: "accepted".to_string(),
+                    response_status: "live".to_string(),
                     error_class: ErrorClass::None,
                     error: None,
                 });
@@ -1775,7 +1781,7 @@ impl LagArbStrategy {
                     levels_consumed: None,
                     size_shares: shares,
                     latency_submit_to_ack_ms: Some(ack_ms),
-                    response_status: "error".to_string(),
+                    response_status: "live_err".to_string(),
                     error_class: ErrorClass::Transient,
                     error: Some(e.to_string()),
                 });
