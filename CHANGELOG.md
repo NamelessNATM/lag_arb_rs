@@ -12,6 +12,20 @@ Replace `{UNIX_EPOCH_5M_BOUNDARY}` with the boundary timestamp for the window yo
 
 ## Unreleased
 
+### Full live readiness confirmed (2026-05-02)
+
+- **Type:** Robustness
+- **File(s):** No code changes — operational validation only
+- **What changed:** All outstanding live-readiness items confirmed in production:
+  - Redeemer pipeline end-to-end validated on a real winning resolution: `winning_value_pending_redemption_pusd` → `STATE_CONFIRMED` → `free_pusd` sequence fired correctly and bankroll updated in TUI
+  - Paper mode TUI tag confirmed working (tag appears in paper mode only, suppressed in live)
+  - All required env vars confirmed set and accepted at startup (`POLY_PRIVATE_KEY`, `POLY_SAFE_ADDRESS`, `POLY_RPC_URL`, `POLYGON_RPC_URL`, `RELAYER_API_KEY`, `RELAYER_API_KEY_ADDRESS`)
+  - On-chain pUSD balance seeding confirmed at startup
+  - Launcher binary presence check and `state/` directory confirmed operational
+  - Bot confirmed live and trading
+- **Why:** Final sign-off gate before treating the bot as production-grade. All previously "pending live validation" items in the changelog now have real-world confirmation.
+- **Result:** Bot is fully live. No outstanding readiness items remain.
+
 ### Fix TUI freeze and AskMissing gate failure (2026-05-02)
 
 - **Type:** Robustness
