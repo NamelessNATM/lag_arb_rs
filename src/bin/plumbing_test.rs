@@ -103,6 +103,16 @@ async fn main() -> Result<()> {
         .map(|v| !v.trim().is_empty())
         .unwrap_or(false);
     println!("plumbing_test: builder attribution enabled={has_builder}");
+
+    // Pre-warm the TLS connection to the CLOB host so the first order doesn't pay cold-start cost.
+    {
+        let warm_client = reqwest::Client::builder()
+            .tcp_nodelay(true)
+            .timeout(std::time::Duration::from_secs(5))
+            .build()?;
+        let _ = warm_client.get(format!("{}/time", cfg.clob_host)).send().await;
+    }
+
     let clob = LiveClob::new(
         &cfg.private_key,
         &cfg.safe_address,

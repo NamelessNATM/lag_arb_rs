@@ -29,7 +29,7 @@ futures-util = "0.3"
 rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs"] }
 
 # HTTP + time for Gamma API client
-reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "http2"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 chrono = { version = "0.4", features = ["clock"] }
 
 # HMAC + Base64 for CLOB L2 auth
