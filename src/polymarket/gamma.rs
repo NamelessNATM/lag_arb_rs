@@ -36,6 +36,7 @@ impl GammaClient {
         let timeout = Duration::from_secs(timeout_secs.unwrap_or(10));
         let client = Client::builder()
             .timeout(timeout)
+            .tcp_nodelay(true)
             .build()
             .map_err(|e| anyhow!("failed to build Gamma HTTP client: {e}"))?;
 

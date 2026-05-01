@@ -65,7 +65,10 @@ impl ClobClient {
     pub fn new_stub() -> Self {
         let host = env::var("POLY_CLOB_HOST").unwrap_or_else(|_| "https://clob.polymarket.com".to_string());
         Self::new(host).unwrap_or_else(|_| Self {
-            http: reqwest::Client::new(),
+            http: reqwest::Client::builder()
+                .tcp_nodelay(true)
+                .build()
+                .unwrap_or_default(),
             host: "https://clob.polymarket.com".to_string(),
         })
     }
@@ -74,6 +77,7 @@ impl ClobClient {
         let host = host.trim().trim_end_matches('/').to_string();
         let http = reqwest::Client::builder()
             .timeout(std::time::Duration::from_secs(15))
+            .tcp_nodelay(true)
             .build()
             .map_err(|e| ClobError::RequestFailed(e.to_string()))?;
         Ok(Self { http, host })
