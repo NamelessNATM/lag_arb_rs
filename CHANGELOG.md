@@ -16,6 +16,11 @@
 
 - Cleared local Phase 5 / resolution CSV logs under `state/logs/*` and reset paper inventory state (`state/paper_inventory_v1.json`) to a clean `$100` starting balance; removed stale dedup state file `state/phase4_last_market.json`.
 
+### Plumbing test & CLOB HTTP stack
+
+- **`plumbing_test`**: Issue a best-effort `GET {clob_host}/time` via a short-lived `reqwest::Client` (TCP_NODELAY, 5s timeout) immediately before `LiveClob::new()`, so the first timed place/cancel measures a warm TLS path instead of paying a cold reconnect after tens of seconds of unrelated setup.
+- **`Cargo.toml`**: Removed the `http2` feature from `reqwest`, leaving HTTP/1.1 + keep-alive for sequential CLOB requests where HTTP/2 multiplexing offers little benefit but adds connection setup (e.g. SETTINGS) overhead.
+
 ### Execution sizing
 
 - Replaced fixed first/follow notional execution sizing (`$4.00` then `$2.50`) in `execute_buy()` with **formula-driven, fee-aware sizing** that solves required collateral for a target net share floor in one pass.
