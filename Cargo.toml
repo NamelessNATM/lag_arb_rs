@@ -74,5 +74,9 @@ path = "src/bin/tui.rs"
 name = "launcher"
 path = "src/bin/launcher.rs"
 
+[[bin]]
+name = "redeemer"
+path = "src/bin/redeemer.rs"
+
 [dev-dependencies]
 static_assertions = "1.1.0"

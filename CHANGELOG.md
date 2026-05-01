@@ -1,5 +1,11 @@
 ## Unreleased
 
+### Standalone redeemer binary (2026-05-01)
+
+- Added **`redeemer`** binary (`src/bin/redeemer.rs`, `Cargo.toml`) that redeems winning Polymarket CTF positions through the Polymarket Relayer on the PROXY wallet path (gasless). CLI: **`--condition-id <bytes32>`** and optional **`--neg-risk`**; builds `redeemPositions` calldata, wraps it in proxy transaction encoding, signs with the EOA private key (EIP-191), submits to the relayer, and polls until **`STATE_CONFIRMED`** or **`STATE_FAILED`**.
+- **Motivation:** In live mode the bot accumulates winning CTF tokens but had no code path to convert them to pUSD; redemption runs out-of-process so a crash there cannot affect the trading loop.
+- **Verification:** End-to-end test on resolved BTC 5m market `condition_id=0xe08b657642a4f8185f69feb2504e8aa3bd732ab956ab97fe4850c390b52dc3c4` reached **`STATE_CONFIRMED`** in ~10s. CLOB HTTP RTT baseline: place=20ms, cancel=19ms.
+
 ### Strategy gating
 
 - **Edge floor (re-enabled)**: Restored enforced edge gating in `eval_signal`: BUYs now require `(fair - best_ask) >= edge_floor` (CLI `--edge-floor`, default `0.01`). Added explicit `GateFail::EdgeTooSmall` for traceability in logs/TUI.
