@@ -2288,7 +2288,7 @@ fn ahead_count(elapsed_s: f64, buy_count: u32, max_buys: u32) -> u32 {
     if max_buys == 0 {
         return 0;
     }
-    let slot_len = TRADABLE_SPAN_SEC / max_buys as f64;
+    let slot_len = TRADABLE_SPAN_SEC / max_buys as f64; // 240s tradable window: 300s market minus 60s blocked at open
     if !(slot_len.is_finite() && slot_len > 0.0) {
         return 0;
     }

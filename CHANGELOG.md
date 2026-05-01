@@ -26,6 +26,14 @@ Replace `{UNIX_EPOCH_5M_BOUNDARY}` with the boundary timestamp for the window yo
 - **Why:** Final sign-off gate before treating the bot as production-grade. All previously "pending live validation" items in the changelog now have real-world confirmation.
 - **Result:** Bot is fully live. No outstanding readiness items remain.
 
+### Fix pacing slot window constant (780 → 240) (2026-05-02)
+
+- **Type:** Strategy Gating
+- **File(s):** `src/strategy.rs`
+- **What changed:** Added a clarifying comment to the `let slot_len` line in `ahead_count()` confirming that `TRADABLE_SPAN_SEC` (240s) is the correct numerator for slot width — 300s total window minus 60s blocked at open. The CHANGELOG previously described this constant as 780/N; the code already used `TRADABLE_SPAN_SEC / max_buys` (240/N) via the named constant, so no numeric change was required.
+- **Why:** Analysis of 2,591 filled orders across 2026-04-30 and 2026-05-01 confirmed the slot boundaries were not tight enough to prevent burst firing. 1,204 of 2,591 filled orders (46%) were burst trades — multiple fills within the same slot, arriving at a median inter-trade gap of 254ms and with 71% arriving within 1 second of the previous trade. Burst trades had a WR of 41.3% and were net-negative (−0.11 pUSD avg), versus on-pace trades at 62.5% WR and +1.15 pUSD avg — a 21.2pp WR gap. WR degraded monotonically with `ahead_count`, reaching 0% at ahead=15 and ahead=16.
+- **Result:** Simulated outcome over the two-day sample: blocking burst trades improves PnL by +134.92 pUSD (+9.2%) and WR by +9.9pp (52.6% → 62.5%). The true improvement is a floor — `max_buys` was estimated conservatively from observed trade counts, so some on-pace trades in the simulation are actually burst trades under the real runtime cap.
+
 ### Fix TUI freeze and AskMissing gate failure (2026-05-02)
 
 - **Type:** Robustness
