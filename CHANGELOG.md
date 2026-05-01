@@ -46,6 +46,14 @@ Replace `{UNIX_EPOCH_5M_BOUNDARY}` with the boundary timestamp for the window yo
 - **Why:** `post_limit_buy_with_opts` calls `get_token_meta_cached` before signing. On a cache miss (guaranteed on every rotation since cache TTL matches market duration) this fires two parallel HTTP requests — tick-size + neg-risk — adding ~20ms to the first order's critical path per cycle.
 - **Result:** Pending live validation. Monitor `latency_submit_to_ack_ms` in the order CSV for first-order rows at market boundaries. Expected: drops from ~40ms to ~20ms on the first buy of each new cycle once the pre-warm completes before the signal fires.
 
+### Fix salt overflow causing ~50% of FAK orders to be rejected (2026-05-01)
+
+- **Type:** Robustness
+- **File(s):** `src/polymarket/live_clob.rs`
+- **What changed:** Masked the randomly generated `salt_u64` to the positive signed int64 range by ANDing with `0x7FFF_FFFF_FFFF_FFFFu64` immediately after generation. Salt is now guaranteed to be `<= i64::MAX` (9,223,372,036,854,775,807) on every order submission.
+- **Why:** The Polymarket CLOB v2 server deserialises the salt JSON field as a signed int64. Rust’s `rand::thread_rng().gen::<u64>()` produces values across the full uint64 range, meaning ~50% of generated salts exceeded `i64::MAX`. Those orders were rejected with HTTP 400 `{"error":"Invalid order payload"}` — no sub-error, no fill, but the bot recorded a lot via `commit_partial_fill` anyway (phantom position bug, separate thread). Root cause confirmed by correlating every failing salt (> 9.22 × 10^18) against every accepted salt (< 9.22 × 10^18) across a full order window.
+- **Result:** All FAK orders accepted by the CLOB in the first live cycle post-fix. Bot recorded first live profitable trade — $11 PnL on the session.
+
 ### Strategy gating
 
 - **Edge floor (re-enabled)**: Restored enforced edge gating in `eval_signal`: BUYs now require `(fair - best_ask) >= edge_floor` (CLI `--edge-floor`, default `0.01`). Added explicit `GateFail::EdgeTooSmall` for traceability in logs/TUI.

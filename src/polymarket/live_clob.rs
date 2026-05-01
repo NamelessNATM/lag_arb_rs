@@ -309,7 +309,7 @@ impl LiveClob {
             .map_err(|e| ClobSubmitError::Network(format!("order amounts: {e}")))?;
 
         // Keep `salt` small enough to serialize as a JSON integer (CLOB V2 schema).
-        let salt_u64: u64 = rand::thread_rng().gen();
+        let salt_u64: u64 = rand::thread_rng().gen::<u64>() & 0x7FFF_FFFF_FFFF_FFFFu64;
         let salt = U256::from(salt_u64);
 
         let token_u = U256::from_str_radix(token_id, 10)
@@ -370,7 +370,6 @@ impl LiveClob {
                 .l2_headers("POST", path, &serialized)
                 .map_err(|e| ClobSubmitError::Network(format!("l2 headers: {e}")))?;
 
-            eprintln!("[CLOB_REQUEST_BODY] {}", serialized);
             let start = std::time::Instant::now();
             let resp_res = self
                 .http

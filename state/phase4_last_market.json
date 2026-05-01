@@ -1,13 +1,8 @@
 {
   "version": 1,
   "paper_accounting_resets_on_restart": true,
-  "market_slug": "btc-updown-5m-1777658400",
+  "market_slug": "btc-updown-5m-1777662000",
   "max_buys_in_market": 4,
-  "last_favored_side": "Up",
-  "last_fingerprint": {
-    "side": "Up",
-    "best_ask_cents": 45,
-    "fair_cents": 51,
-    "time_left_bucket_s": 240
-  }
+  "last_favored_side": null,
+  "last_fingerprint": null
 }
