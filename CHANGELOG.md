@@ -12,6 +12,25 @@ Replace `{UNIX_EPOCH_5M_BOUNDARY}` with the boundary timestamp for the window yo
 
 ## Unreleased
 
+### Fix TUI freeze and AskMissing gate failure (2026-05-02)
+
+- **Type:** Robustness
+- **File(s):** `src/strategy.rs`
+- **What changed:** Three fixes applied in sequence after diagnosis via debug logging:
+  1. **`sync_status` never called in run loop** — added `self.sync_status(Some(snap.last_price)).await` as the final statement in `on_spot` before returning `res`. Removed temporary `DEBUG [run]` `eprintln!` statements added during diagnosis.
+  2. **Orderbook and best-ask not seeded at startup** — after `rebuild_best_ask_feed` in `run()`, added `tokio::task::yield_now().await` followed by re-broadcasting cached `current_orderbook` snapshots for both the up and down tokens through `book_tx`. This ensures `on_book` and the `BestAskFeed` task both receive initial state without waiting for the next WS `price_change` event. Added `Closed` error logging on all broadcast receivers in the run loop (`spot_rx`, `best_ask_rx`, `book_rx`, `market_change_rx`, `closed_kline_rx`).
+  3. **Same seeding gap after market change** — applied the identical yield + replay pattern inside `on_market_change` after `rebuild_best_ask_feed`, so every market rotation seeds both sides correctly.
+- **Why:** The TUI was receiving exactly one UDP snapshot at startup and freezing because `sync_status` was never called inside the run loop. Separately, the Polymarket orderbook initial WS snapshots were broadcast before `book_rx` and the `BestAskFeed` task subscribed — tokio broadcast channels do not replay to new subscribers — leaving `last_best_ask_up/down` permanently `None` and causing `AskMissing` gate failures indefinitely. The market change path had the same seeding gap.
+- **Result:** TUI updates continuously at Binance trade cadence. Order book panels populate immediately on startup and after every market rotation. `AskMissing` gate failure eliminated. Bot trading normally.
+
+### Redeemer end-to-end validation confirmed (2026-05-02)
+
+- **Type:** Robustness
+- **File(s):** `src/bin/redeemer.rs`, `src/bin/launcher.rs` (no code changes)
+- **What changed:** Live end-to-end validation of the full redemption pipeline confirmed working in production.
+- **Why:** The redeemer and launcher wiring (built 2026-05-01) was previously marked “pending live validation.” This session confirmed the complete flow: strategy appends to `state/redeem_queue.txt` → launcher picks up the queue → runs `check_pusd_balance` → invokes `redeemer --condition-id` → polls until `STATE_CONFIRMED` → writes confirmation to `state/launcher_inject.txt` → bot promotes winnings from pending to spendable → TUI reflects updated bankroll.
+- **Result:** Full redemption pipeline validated live. pUSD balance increased post-redemption as expected. `STATE_CONFIRMED` observed within ~10s of redeemer invocation.
+
 ### Standalone redeemer binary (2026-05-01)
 
 - Added **`redeemer`** binary (`src/bin/redeemer.rs`, `Cargo.toml`) that redeems winning Polymarket CTF positions through the Polymarket Relayer on the PROXY wallet path (gasless). CLI: **`--condition-id <bytes32>`** and optional **`--neg-risk`**; builds `redeemPositions` calldata, wraps it in proxy transaction encoding, signs with the EOA private key (EIP-191), submits to the relayer, and polls until **`STATE_CONFIRMED`** or **`STATE_FAILED`**.

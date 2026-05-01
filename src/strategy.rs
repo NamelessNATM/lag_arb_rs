@@ -881,6 +881,22 @@ impl LagArbStrategy {
         // Build initial best-ask feed for current market if available.
         if let Ok(m) = self.current_market().await {
             self.rebuild_best_ask_feed(&m);
+            // Yield so the BestAskFeed task spawned above can subscribe to book_tx
+            // before we replay the cached snapshots through it.
+            tokio::task::yield_now().await;
+            // Re-broadcast cached orderbook snapshots for both tokens. This ensures
+            // book_rx (on_book) and the BestAskFeed task (on_best_ask) both receive
+            // the initial state without waiting for the next WS price_change event.
+            if let Some(up_id) = m.up_token().map(|s| s.to_string()) {
+                if let Some(snap) = self.market_manager.current_orderbook(&up_id) {
+                    let _ = self.market_manager.book_tx.send(snap);
+                }
+            }
+            if let Some(down_id) = m.down_token().map(|s| s.to_string()) {
+                if let Some(snap) = self.market_manager.current_orderbook(&down_id) {
+                    let _ = self.market_manager.book_tx.send(snap);
+                }
+            }
         }
 
         let mut vol_interval = tokio::time::interval(Duration::from_secs(60 * 60));
@@ -895,6 +911,17 @@ impl LagArbStrategy {
                     self.telemetry_check_btc_realized_vol_24h().await;
                 }
                 recv = self.spot_rx.recv() => {
+                    match &recv {
+                        Ok(_) => {}
+                        Err(e) => {
+                            match e {
+                                broadcast::error::RecvError::Lagged(_n) => {}
+                                broadcast::error::RecvError::Closed => {
+                                    eprintln!("ERROR [run] spot_rx closed — Binance feed task died");
+                                }
+                            }
+                        }
+                    }
                     if let Ok(snap) = recv {
                         self.on_spot(snap).await?;
                     }
@@ -902,21 +929,29 @@ impl LagArbStrategy {
                 recv = self.best_ask_rx.recv() => {
                     if let Ok(snap) = recv {
                         self.on_best_ask(snap).await?;
+                    } else if let Err(broadcast::error::RecvError::Closed) = recv {
+                        eprintln!("ERROR [run] best_ask_rx closed — BestAskFeed task died");
                     }
                 }
                 recv = self.book_rx.recv() => {
                     if let Ok(snapshot) = recv {
                         self.on_book(snapshot).await?;
+                    } else if let Err(broadcast::error::RecvError::Closed) = recv {
+                        eprintln!("ERROR [run] book_rx closed — MarketWebSocket task died");
                     }
                 }
                 recv = self.market_change_rx.recv() => {
                     if let Ok((old_slug, new_slug)) = recv {
                         self.on_market_change(&old_slug, &new_slug).await?;
+                    } else if let Err(broadcast::error::RecvError::Closed) = recv {
+                        eprintln!("ERROR [run] market_change_rx closed — Polymarket market-change broadcast died");
                     }
                 }
                 recv = self.closed_kline_rx.recv() => {
                     if let Ok(k) = recv {
                         self.on_closed_kline(k).await?;
+                    } else if let Err(broadcast::error::RecvError::Closed) = recv {
+                        eprintln!("ERROR [run] closed_kline_rx closed — Binance closed-kline feed task died");
                     }
                 }
                 note = self.gamma_resolution_rx.recv() => {
@@ -972,6 +1007,22 @@ impl LagArbStrategy {
 
         if let Ok(m) = self.current_market().await {
             self.rebuild_best_ask_feed(&m);
+            // Yield so the BestAskFeed task spawned above can subscribe to book_tx
+            // before we replay the cached snapshots through it.
+            tokio::task::yield_now().await;
+            // Re-broadcast cached orderbook snapshots for both tokens so on_book and
+            // the BestAskFeed task both receive initial state for the new market
+            // without waiting for the next WS price_change event.
+            if let Some(up_id) = m.up_token().map(|s| s.to_string()) {
+                if let Some(snap) = self.market_manager.current_orderbook(&up_id) {
+                    let _ = self.market_manager.book_tx.send(snap);
+                }
+            }
+            if let Some(down_id) = m.down_token().map(|s| s.to_string()) {
+                if let Some(snap) = self.market_manager.current_orderbook(&down_id) {
+                    let _ = self.market_manager.book_tx.send(snap);
+                }
+            }
         }
 
         // Pre-warm token metadata cache for the new market's token IDs (fire-and-forget).
@@ -1018,6 +1069,7 @@ impl LagArbStrategy {
         self.update_binance_display(snap.last_price).await;
         let res = self.try_trade().await;
         let _ = self.flush_paper_if_due_best_effort();
+        self.sync_status(Some(snap.last_price)).await;
         res
     }
 
