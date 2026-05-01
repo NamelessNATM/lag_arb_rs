@@ -568,12 +568,20 @@ fn render_recent_events(area: Rect, f: &mut Frame<'_>, s: &StatusSnapshot) {
     let items: Vec<ListItem> = if s.recent_events.is_empty() {
         vec![ListItem::new(Line::from("(no events)"))]
     } else {
+        let max_chars = (area.width as usize).saturating_sub(4); // 2 borders + 2 padding
         s.recent_events
             .iter()
             .rev()
             .take(12)
             .rev()
-            .map(|x| ListItem::new(Line::from(x.clone())))
+            .map(|x| {
+                let display = if x.len() > max_chars {
+                    format!("{}…", &x[..max_chars.saturating_sub(1)])
+                } else {
+                    x.clone()
+                };
+                ListItem::new(Line::from(display))
+            })
             .collect()
     };
     f.render_widget(List::new(items).block(block("RECENT EVENTS")), area);

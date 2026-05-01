@@ -404,3 +404,22 @@ Three questions investigated against 2,591 filled paper orders from 2026-04-30 a
 
 Ask ceiling unchanged. Drift floor deferred pending fresh live data. Bot cleared for live trading. `cargo check` passes with zero new warnings. Live sessions now produce non-overlapping log directories from paper sessions.
 
+---
+
+## [2026-05-02] — Truncate long event strings in RECENT EVENTS panel
+
+**Type:** UI
+**File(s):** `src/tui.rs`
+
+### What changed
+
+`render_recent_events` now derives `max_chars` from `area.width - 4` and truncates any event string exceeding that length to `max_chars - 1` chars with a `…` suffix. The empty-state branch and `render_widget` call are unchanged.
+
+### Why
+
+Long redeemer lines (e.g. `[REDEEMER] STATE_CONFIRMED for 0xe08b…`) were overflowing the RECENT EVENTS panel border, breaking TUI layout during redemption sequences.
+
+### Result
+
+All event lines render within the panel boundary. Clipped lines get a `…` suffix so truncation is visually explicit.
+
