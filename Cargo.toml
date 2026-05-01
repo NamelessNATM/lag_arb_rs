@@ -51,26 +51,6 @@ arrow-array = "58.1.0"
 arrow-schema = "58.1.0"
 
 [[bin]]
-name = "research_lag"
-path = "src/bin/research_lag.rs"
-
-[[bin]]
-name = "threshold_sweeper"
-path = "src/bin/threshold_sweeper.rs"
-
-[[bin]]
-name = "share_price_research"
-path = "src/bin/share_price_research.rs"
-
-[[bin]]
-name = "research_spread"
-path = "src/bin/research_spread.rs"
-
-[[bin]]
-name = "research_resolution"
-path = "src/bin/research_resolution.rs"
-
-[[bin]]
 name = "latency_test"
 path = "src/bin/latency_test/main.rs"
 
@@ -95,3 +75,4 @@ name = "launcher"
 path = "src/bin/launcher.rs"
 
 [dev-dependencies]
+static_assertions = "1.1.0"

@@ -80,13 +80,13 @@ async fn main() -> Result<()> {
     }
 
     let gamma = bootstrap::connect_gamma()?;
-    match gamma.get_current_15m_market(&config.coin).await? {
+    match gamma.get_current_5m_market(&config.coin).await? {
         Some(_) => {
-            println!("Discovered active 15m market for {} via Gamma.", config.coin);
+            println!("Discovered active 5m market for {} via Gamma.", config.coin);
         }
         None => {
             eprintln!(
-                "No active 15m market found for {}. Exiting.",
+                "No active 5m market found for {}. Exiting.",
                 config.coin
             );
             std::process::exit(1);
@@ -96,7 +96,7 @@ async fn main() -> Result<()> {
     let manager = match bootstrap::start_market_manager(
         config.coin.clone(),
         gamma,
-        MarketDuration::FifteenMin,
+        MarketDuration::FiveMin,
         30,
         Duration::from_secs(5),
     )

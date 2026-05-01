@@ -6,11 +6,14 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use crate::status::StatusSnapshot;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::prelude::{Alignment, Color, Frame, Line, Span, Style};
-use ratatui::widgets::{Block, Borders, Cell, List, ListItem, Paragraph, Row, Sparkline, Table, Wrap};
+use ratatui::symbols;
+use ratatui::widgets::{
+    Axis, Block, Borders, Cell, Chart, Dataset, GraphType, List, ListItem, Paragraph, Row, Table,
+    Wrap,
+};
 
 #[derive(Debug, Clone)]
 pub struct HistorySeries {
-    pub values: Vec<u64>,
     pub min: Option<f64>,
     pub max: Option<f64>,
 }
@@ -18,11 +21,7 @@ pub struct HistorySeries {
 impl HistorySeries {
     pub fn from_f64(series: &VecDeque<f64>) -> Self {
         if series.is_empty() {
-            return Self {
-                values: Vec::new(),
-                min: None,
-                max: None,
-            };
+            return Self { min: None, max: None };
         }
         let mut min = f64::INFINITY;
         let mut max = f64::NEG_INFINITY;
@@ -33,26 +32,9 @@ impl HistorySeries {
             }
         }
         if !min.is_finite() || !max.is_finite() {
-            return Self {
-                values: Vec::new(),
-                min: None,
-                max: None,
-            };
+            return Self { min: None, max: None };
         }
-
-        // Sparkline needs u64. Shift + scale into a positive range.
-        let scale = 100.0; // 0.01 resolution for both PnL and drift
-        let pad = 1.0; // keep a little headroom
-        let lo = (min - pad) * scale;
-        let mut out: Vec<u64> = Vec::with_capacity(series.len());
-        for &v in series.iter() {
-            let vv = if v.is_finite() { v } else { min };
-            let shifted = (vv * scale) - lo;
-            out.push(shifted.max(0.0).round() as u64);
-        }
-
         Self {
-            values: out,
             min: Some(min),
             max: Some(max),
         }
@@ -63,6 +45,10 @@ impl HistorySeries {
 pub struct UiHistory {
     pub pnl: HistorySeries,
     pub drift_bps: HistorySeries,
+    /// Points `(sample_index, pnl_session_pusd)` for the line chart.
+    pub pnl_line: Vec<(f64, f64)>,
+    /// Points `(sample_index, drift_bps_raw)` for the line chart.
+    pub drift_line: Vec<(f64, f64)>,
 }
 
 fn wall_now_ms() -> u64 {
@@ -158,6 +144,129 @@ fn fmt_opt_u64_ms(v: Option<u64>) -> String {
     v.map(|ms| format!("{ms}ms")).unwrap_or_else(|| "—".to_string())
 }
 
+fn chart_y_bounds(points: &[(f64, f64)]) -> [f64; 2] {
+    let mut min = f64::INFINITY;
+    let mut max = f64::NEG_INFINITY;
+    for (_, y) in points {
+        if y.is_finite() {
+            min = min.min(*y);
+            max = max.max(*y);
+        }
+    }
+    if !min.is_finite() {
+        return [0.0, 1.0];
+    }
+    if (max - min).abs() < 1e-12 {
+        let m = min;
+        return [m - 1.0, m + 1.0];
+    }
+    let pad = (max - min) * 0.06;
+    [min - pad, max + pad]
+}
+
+fn line_chart_title(base: &str, lo: Option<f64>, hi: Option<f64>) -> String {
+    match (lo, hi) {
+        (Some(a), Some(b)) if a.is_finite() && b.is_finite() => format!("{base} [{a:.2}..{b:.2}]"),
+        _ => base.to_string(),
+    }
+}
+
+fn line_chart_title_drift(base: &str, lo: Option<f64>, hi: Option<f64>) -> String {
+    match (lo, hi) {
+        (Some(a), Some(b)) if a.is_finite() && b.is_finite() => {
+            format!("{base} [{a:+.1}..{b:+.1}]")
+        }
+        _ => base.to_string(),
+    }
+}
+
+/// Cartesian line chart (`GraphType::Line`). Uses dot markers + line segments (readable without braille fonts).
+fn render_line_chart(
+    area: Rect,
+    f: &mut Frame<'_>,
+    title: String,
+    points: &[(f64, f64)],
+    line_color: Color,
+    y_labels_signed: bool,
+) {
+    if area.height < 4 || area.width < 8 {
+        f.render_widget(
+            Paragraph::new("(enlarge terminal for charts)").block(
+                Block::default()
+                    .borders(Borders::ALL)
+                    .title(title),
+            ),
+            area,
+        );
+        return;
+    }
+
+    if points.is_empty() {
+        f.render_widget(
+            Paragraph::new("(no samples yet)").block(
+                Block::default()
+                    .borders(Borders::ALL)
+                    .title(title),
+            ),
+            area,
+        );
+        return;
+    }
+
+    let y_bounds = chart_y_bounds(points);
+    let y0 = y_bounds[0];
+    let y1 = y_bounds[1];
+    let ymid = (y0 + y1) / 2.0;
+    let xmax = (points.len().saturating_sub(1).max(1)) as f64;
+    let xmid = xmax / 2.0;
+
+    let y_axis = if y_labels_signed {
+        Axis::default()
+            .style(Style::default().fg(Color::DarkGray))
+            .bounds(y_bounds)
+            .labels([
+                Line::from(format!("{y0:+.1}")),
+                Line::from(format!("{ymid:+.1}")),
+                Line::from(format!("{y1:+.1}")),
+            ])
+    } else {
+        Axis::default()
+            .style(Style::default().fg(Color::DarkGray))
+            .bounds(y_bounds)
+            .labels([
+                Line::from(format!("{y0:.2}")),
+                Line::from(format!("{ymid:.2}")),
+                Line::from(format!("{y1:.2}")),
+            ])
+    };
+
+    let dataset = Dataset::default()
+        .marker(symbols::Marker::Dot)
+        .style(Style::default().fg(line_color))
+        .graph_type(GraphType::Line)
+        .data(points);
+
+    let chart = Chart::new(vec![dataset])
+        .block(
+            Block::default()
+                .borders(Borders::ALL)
+                .title(Line::from(title)),
+        )
+        .x_axis(
+            Axis::default()
+                .style(Style::default().fg(Color::DarkGray))
+                .bounds([0.0, xmax])
+                .labels([
+                    Line::from("0"),
+                    Line::from(format!("{xmid:.0}")),
+                    Line::from(format!("{xmax:.0}")),
+                ]),
+        )
+        .y_axis(y_axis);
+
+    f.render_widget(chart, area);
+}
+
 fn render_header(area: Rect, f: &mut Frame<'_>, s: &StatusSnapshot) {
     let (ends, ends_color) = countdown_label(s.time_left_s);
     let conn = conn_color(s.spot_age_ms, s.ask_age_ms);
@@ -192,9 +301,7 @@ fn render_header(area: Rect, f: &mut Frame<'_>, s: &StatusSnapshot) {
     ]);
 
     f.render_widget(
-        Paragraph::new(vec![line])
-            .alignment(Alignment::Left)
-            .wrap(Wrap { trim: true }),
+        Paragraph::new(vec![line]).alignment(Alignment::Left),
         area,
     );
 }
@@ -225,7 +332,7 @@ fn render_account_risk(area: Rect, f: &mut Frame<'_>, s: &StatusSnapshot) {
         ]),
     ];
 
-    f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: true }).block(block("ACCOUNT & RISK")), area);
+    f.render_widget(Paragraph::new(lines).block(block("ACCOUNT & RISK")), area);
 }
 
 fn render_market_overview(area: Rect, f: &mut Frame<'_>, s: &StatusSnapshot) {
@@ -245,43 +352,72 @@ fn render_market_overview(area: Rect, f: &mut Frame<'_>, s: &StatusSnapshot) {
         .last_kline_wall_ms
         .map(|t| (now_ms.saturating_sub(t)) as f64 / 1000.0);
 
-    let feed_seg = |label: &str, age_s: Option<f64>| -> Line<'static> {
-        match age_s {
-            None => Line::from(vec![
-                Span::raw(label.to_string()),
+    let mut feed_spans: Vec<Span> = vec![Span::raw("Feeds  : ")];
+    feed_spans.push(Span::raw("trade_ws"));
+    match trade_age_s {
+        None => {
+            feed_spans.extend([
                 Span::raw(" ["),
                 Span::styled("X", Style::default().fg(Color::Red)),
                 Span::raw(" —]"),
-            ]),
-            Some(a) if a < 2.0 => Line::from(vec![
-                Span::raw(label.to_string()),
-                Span::raw(" ["),
-                Span::styled(format!("^ {:.1}s", a), Style::default().fg(Color::Green)),
-                Span::raw("]"),
-            ]),
-            Some(a) => Line::from(vec![
-                Span::raw(label.to_string()),
-                Span::raw(" ["),
-                Span::styled(format!("X {:.1}s", a), Style::default().fg(Color::Red)),
-                Span::raw("]"),
-            ]),
+            ]);
         }
-    };
+        Some(a) if a < 2.0 => {
+            feed_spans.push(Span::raw(" ["));
+            feed_spans.push(Span::styled(
+                format!("^ {a:.1}s"),
+                Style::default().fg(Color::Green),
+            ));
+            feed_spans.push(Span::raw("]"));
+        }
+        Some(a) => {
+            feed_spans.push(Span::raw(" ["));
+            feed_spans.push(Span::styled(
+                format!("X {a:.1}s"),
+                Style::default().fg(Color::Red),
+            ));
+            feed_spans.push(Span::raw("]"));
+        }
+    }
+    feed_spans.push(Span::raw(" | kline_5m"));
+    match kline_age_s {
+        None => {
+            feed_spans.extend([
+                Span::raw(" ["),
+                Span::styled("X", Style::default().fg(Color::Red)),
+                Span::raw(" —]"),
+            ]);
+        }
+        Some(a) if a < 2.0 => {
+            feed_spans.push(Span::raw(" ["));
+            feed_spans.push(Span::styled(
+                format!("^ {a:.1}s"),
+                Style::default().fg(Color::Green),
+            ));
+            feed_spans.push(Span::raw("]"));
+        }
+        Some(a) => {
+            feed_spans.push(Span::raw(" ["));
+            feed_spans.push(Span::styled(
+                format!("X {a:.1}s"),
+                Style::default().fg(Color::Red),
+            ));
+            feed_spans.push(Span::raw("]"));
+        }
+    }
 
     let lines = vec![
         Line::from("Market : —"),
         Line::from(format!("Slug   : {slug}")),
         Line::from(format!("Binance: Open {open} | Last {last}")),
         Line::from(format!("Bucket : Closes in {bucket}")),
-        Line::from(vec![
-            Span::raw("Feeds  : "),
-            Span::raw(feed_seg("trade_ws", trade_age_s).to_string()),
-            Span::raw(" | "),
-            Span::raw(feed_seg("kline_15m", kline_age_s).to_string()),
-        ]),
+        Line::from(feed_spans),
     ];
 
-    f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: true }).block(block("MARKET & EXCHANGE OVERVIEW")), area);
+    f.render_widget(
+        Paragraph::new(lines).block(block("MARKET & EXCHANGE OVERVIEW")),
+        area,
+    );
 }
 
 fn render_algo_gates(area: Rect, f: &mut Frame<'_>, s: &StatusSnapshot) {
@@ -446,66 +582,113 @@ fn render_recent_events(area: Rect, f: &mut Frame<'_>, s: &StatusSnapshot) {
 fn render_metrics_and_graphs(area: Rect, f: &mut Frame<'_>, s: &StatusSnapshot, h: &UiHistory) {
     let chunks = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([Constraint::Length(7), Constraint::Min(0)])
+        .constraints([Constraint::Length(8), Constraint::Min(6)])
         .split(area);
 
-    // Metrics.
-    let ev = s.fair_edge;
-    let ev_line = match ev {
+    let edge_line = match s.fair_edge {
         Some(v) if v.is_finite() => Line::from(vec![
-            Span::styled("CURRENT EV / $: ", Style::default().fg(Color::White)),
-            Span::styled(format!("{v:+.4}"), Style::default().fg(if v >= 0.0 { Color::Green } else { Color::Red })),
+            Span::styled("Edge (fair-ask): ", Style::default().fg(Color::White)),
+            Span::styled(
+                format!("{v:+.4}"),
+                Style::default().fg(if v >= 0.0 { Color::Green } else { Color::Red }),
+            ),
         ]),
-        _ => Line::from("CURRENT EV / $: —"),
+        _ => Line::from("Edge (fair-ask): —"),
     };
+
+    let ev_premium_line = match (s.ev_per_usd_staked, s.realized_ev_per_usd_session) {
+        (Some(v), _) if v.is_finite() => Line::from(vec![
+            Span::styled("EV / $ premium: ", Style::default().fg(Color::White)),
+            Span::styled(
+                format!("{:+.1}%", v * 100.0),
+                Style::default().fg(if v >= 0.0 { Color::Green } else { Color::Red }),
+            ),
+            Span::styled("  (=edge/ask)", Style::default().fg(Color::DarkGray)),
+        ]),
+        (None, Some(v)) if v.is_finite() => Line::from(vec![
+            Span::styled("EV / $ premium: ", Style::default().fg(Color::White)),
+            Span::styled(
+                format!("{:+.1}%", v * 100.0),
+                Style::default().fg(if v >= 0.0 { Color::Green } else { Color::Red }),
+            ),
+            Span::styled(
+                "  (realized / settled stake)",
+                Style::default().fg(Color::DarkGray),
+            ),
+        ]),
+        _ => Line::from("EV / $ premium: —"),
+    };
+
+    let won = s.lots_won_session;
+    let lost = s.lots_lost_session;
+    let wr_line = if won + lost > 0 {
+        let pct = 100.0 * f64::from(won) / f64::from(won + lost);
+        Line::from(format!(
+            "Win rate (lots) : {pct:.1}%  ({won}W / {lost}L resolved)"
+        ))
+    } else {
+        Line::from("Win rate (lots) : —  (no resolutions yet)")
+    };
+
+    let avg_fill_line = match s.avg_edge_at_fills {
+        Some(v) if v.is_finite() => Line::from(vec![
+            Span::styled("Avg edge (fills): ", Style::default().fg(Color::White)),
+            Span::styled(
+                format!("{v:+.4}"),
+                Style::default().fg(if v >= 0.0 { Color::Green } else { Color::Red }),
+            ),
+            Span::styled(
+                format!("  (n={})", s.edge_capture_fill_count),
+                Style::default().fg(Color::DarkGray),
+            ),
+        ]),
+        _ => Line::from("Avg edge (fills): —  (no fills yet)"),
+    };
+
     let metrics = Paragraph::new(vec![
         Line::from(""),
-        ev_line,
-        Line::from("WIN RATE (Sess)  : —"),
-        Line::from("AVG EDGE CAPTURE : —"),
-        Line::from(""),
+        edge_line,
+        ev_premium_line,
+        wr_line,
+        avg_fill_line,
     ])
-    .block(block("STRATEGY METRICS & LIVE GRAPHS"))
+    .block(block("STRATEGY METRICS"))
     .wrap(Wrap { trim: true });
     f.render_widget(metrics, chunks[0]);
 
-    // Graphs: split into two panels.
+    let pnl_title = line_chart_title("PnL (session)", h.pnl.min, h.pnl.max);
+    let drift_title = line_chart_title_drift("Drift (bps)", h.drift_bps.min, h.drift_bps.max);
+
     let graphs = Layout::default()
         .direction(Direction::Vertical)
         .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
         .split(chunks[1]);
 
-    let pnl_title = match (h.pnl.min, h.pnl.max) {
-        (Some(mi), Some(ma)) => format!("PnL CURVE (Session)  [{mi:.2}..{ma:.2}]"),
-        _ => "PnL CURVE (Session)".to_string(),
-    };
-    let drift_title = match (h.drift_bps.min, h.drift_bps.max) {
-        (Some(mi), Some(ma)) => format!("DRIFT VELOCITY (bps)  [{mi:+.2}..{ma:+.2}]"),
-        _ => "DRIFT VELOCITY (bps)".to_string(),
-    };
-
-    let pnl = Sparkline::default()
-        .block(block(&pnl_title))
-        .data(&h.pnl.values)
-        .style(Style::default().fg(Color::Green))
-        .max(h.pnl.values.iter().copied().max().unwrap_or(1));
-    f.render_widget(pnl, graphs[0]);
-
-    let drift = Sparkline::default()
-        .block(block(&drift_title))
-        .data(&h.drift_bps.values)
-        .style(Style::default().fg(Color::Cyan))
-        .max(h.drift_bps.values.iter().copied().max().unwrap_or(1));
-    f.render_widget(drift, graphs[1]);
+    render_line_chart(
+        graphs[0],
+        f,
+        pnl_title,
+        &h.pnl_line,
+        Color::Green,
+        false,
+    );
+    render_line_chart(
+        graphs[1],
+        f,
+        drift_title,
+        &h.drift_line,
+        Color::Cyan,
+        true,
+    );
 }
 
 pub fn ui(f: &mut Frame<'_>, s: &StatusSnapshot, h: &UiHistory) {
     let root = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
-            Constraint::Length(2),
+            Constraint::Length(3),
             Constraint::Length(7),
-            Constraint::Length(5),
+            Constraint::Length(6),
             Constraint::Min(0),
         ])
         .split(f.area());

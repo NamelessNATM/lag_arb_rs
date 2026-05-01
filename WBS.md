@@ -10,7 +10,7 @@ This document is the **authoritative roadmap** for the architectural rewrite to 
 - **Locked thresholds (all must be true to fire)**:
   - **Drift**: +1 to +10 bps, strictly positive in favored direction (do not trade negative drift).
   - **Time remaining**: 120 to 600 seconds (do not trade in last 2 minutes).
-  - **Price ceiling**: Best Ask \( \le 0.85 \).
+  - **Price ceiling**: Best Ask \( \le 0.49 \).
 - **Sizing**:
   - **Initial buy**: $4.00
   - **Follow-on buys** (same market): $2.50
@@ -279,7 +279,7 @@ This document is the **authoritative roadmap** for the architectural rewrite to 
 - **Time gate**
   - ✅ Only allow \( 120 \le time\_left\_s \le 600 \).
 - **Price ceiling**
-  - ✅ Only allow if Best Ask \( \le 0.85 \).
+  - ✅ Only allow if Best Ask \( \le 0.49 \).
 - **Data quality gates**
   - ✅ Require fresh Binance snapshot and fresh best ask quotes.
 

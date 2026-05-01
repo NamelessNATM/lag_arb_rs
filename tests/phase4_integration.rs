@@ -49,17 +49,17 @@ fn phase4_multibuy_stacking_executes_three_buys_minimum() {
     let mut clock = ManualClock::new(1_000_000);
     let mut eng = Phase4PaperEngine::new(100.0, 4.0);
 
-    let slug = "btc-updown-15m-1700000000";
+    let slug = "btc-updown-5m-1700000000";
     let slug_ts = Some(1_700_000_000);
     let kline_start_ms = (1_700_000_000_u64) * 1000;
 
-    let ask_lvls_up = [lvl(0.55, 100.0)];
-    let ask_lvls_dn = [lvl(0.55, 100.0)];
+    let ask_lvls_up = [lvl(0.49, 100.0)];
+    let ask_lvls_dn = [lvl(0.49, 100.0)];
 
-    // Drift holds +3 bps; asks fall 0.55 -> 0.52 -> 0.48 across ticks.
+    // Drift holds +3 bps; asks fall 0.49 -> 0.48 -> 0.47 across ticks.
     let s = spot(3.0, 100.0, 100.03, kline_start_ms, clock.now_ms());
-    let a_up_1 = ask(UpDownSide::Up, 0.55, "up", clock.now_ms());
-    let a_dn = ask(UpDownSide::Down, 0.55, "dn", clock.now_ms());
+    let a_up_1 = ask(UpDownSide::Up, 0.49, "up", clock.now_ms());
+    let a_dn = ask(UpDownSide::Down, 0.49, "dn", clock.now_ms());
     assert!(eng
         .on_tick(
             slug,
@@ -69,7 +69,7 @@ fn phase4_multibuy_stacking_executes_three_buys_minimum() {
             Some(&a_dn),
             &ask_lvls_up,
             &ask_lvls_dn,
-            360,
+            240,
             clock.now_ms(),
             &clock,
         )
@@ -77,8 +77,8 @@ fn phase4_multibuy_stacking_executes_three_buys_minimum() {
 
     clock.advance_ms(1_000);
     let s2 = spot(3.0, 100.0, 100.03, kline_start_ms, clock.now_ms());
-    let a_up_2 = ask(UpDownSide::Up, 0.52, "up", clock.now_ms());
-    let ask_lvls_up2 = [lvl(0.52, 100.0)];
+    let a_up_2 = ask(UpDownSide::Up, 0.48, "up", clock.now_ms());
+    let ask_lvls_up2 = [lvl(0.48, 100.0)];
     assert!(eng
         .on_tick(
             slug,
@@ -88,7 +88,7 @@ fn phase4_multibuy_stacking_executes_three_buys_minimum() {
             Some(&a_dn),
             &ask_lvls_up2,
             &ask_lvls_dn,
-            300,
+            230,
             clock.now_ms(),
             &clock,
         )
@@ -96,8 +96,8 @@ fn phase4_multibuy_stacking_executes_three_buys_minimum() {
 
     clock.advance_ms(1_000);
     let s3 = spot(3.0, 100.0, 100.03, kline_start_ms, clock.now_ms());
-    let a_up_3 = ask(UpDownSide::Up, 0.48, "up", clock.now_ms());
-    let ask_lvls_up3 = [lvl(0.48, 100.0)];
+    let a_up_3 = ask(UpDownSide::Up, 0.47, "up", clock.now_ms());
+    let ask_lvls_up3 = [lvl(0.47, 100.0)];
     assert!(eng
         .on_tick(
             slug,
@@ -107,7 +107,7 @@ fn phase4_multibuy_stacking_executes_three_buys_minimum() {
             Some(&a_dn),
             &ask_lvls_up3,
             &ask_lvls_dn,
-            240,
+            220,
             clock.now_ms(),
             &clock,
         )
@@ -127,18 +127,18 @@ fn phase4_negative_drift_buys_down_side() {
     let mut clock = ManualClock::new(2_000_000);
     let mut eng = Phase4PaperEngine::new(100.0, 4.0);
 
-    let slug = "btc-updown-15m-1700000000";
+    let slug = "btc-updown-5m-1700000000";
     let slug_ts = Some(1_700_000_000);
     let kline_start_ms = (1_700_000_000_u64) * 1000;
 
-    let ask_lvls = [lvl(0.52, 100.0)];
+    let ask_lvls = [lvl(0.48, 100.0)];
 
     // Phase 1: +3 bps for ~2 minutes => Up buys.
     for i in 0..2 {
         clock.advance_ms(1_000);
         let s = spot(3.0, 100.0, 100.03, kline_start_ms, clock.now_ms());
-        let a_up = ask(UpDownSide::Up, 0.52, "up", clock.now_ms());
-        let a_dn = ask(UpDownSide::Down, 0.52, "dn", clock.now_ms());
+        let a_up = ask(UpDownSide::Up, 0.48, "up", clock.now_ms());
+        let a_dn = ask(UpDownSide::Down, 0.48, "dn", clock.now_ms());
         let did = eng
             .on_tick(
                 slug,
@@ -148,7 +148,7 @@ fn phase4_negative_drift_buys_down_side() {
                 Some(&a_dn),
                 &ask_lvls,
                 &ask_lvls,
-                600 - (i * 60) as i64,
+                240 - (i * 30) as i64,
                 clock.now_ms(),
                 &clock,
             )
@@ -162,8 +162,8 @@ fn phase4_negative_drift_buys_down_side() {
     for i in 0..2 {
         clock.advance_ms(1_000);
         let s = spot(-3.0, 100.0, 99.97, kline_start_ms, clock.now_ms());
-        let a_up = ask(UpDownSide::Up, 0.52, "up", clock.now_ms());
-        let a_dn = ask(UpDownSide::Down, 0.52, "dn", clock.now_ms());
+        let a_up = ask(UpDownSide::Up, 0.48, "up", clock.now_ms());
+        let a_dn = ask(UpDownSide::Down, 0.48, "dn", clock.now_ms());
         let did = eng
             .on_tick(
                 slug,
@@ -173,7 +173,7 @@ fn phase4_negative_drift_buys_down_side() {
                 Some(&a_dn),
                 &ask_lvls,
                 &ask_lvls,
-                480 - (i * 60) as i64,
+                210 - (i * 30) as i64,
                 clock.now_ms(),
                 &clock,
             )
@@ -200,15 +200,15 @@ fn kill_switch_redemption_grace_bug_regression_free_near_zero_with_pending_winne
     // Use safety_factor=1.0 so the cap allows the first $4 buy in this test.
     let mut eng = Phase4PaperEngine::new(4.01, 1.0);
 
-    let slug = "btc-updown-15m-1700000000";
+    let slug = "btc-updown-5m-1700000000";
     let slug_ts = Some(1_700_000_000);
     let kline_start_ms = (1_700_000_000_u64) * 1000;
 
-    let ask_lvls = [lvl(0.50, 100.0)];
+    let ask_lvls = [lvl(0.49, 100.0)];
 
     let s = spot(3.0, 100.0, 100.03, kline_start_ms, clock.now_ms());
-    let a_up = ask(UpDownSide::Up, 0.50, "up", clock.now_ms());
-    let a_dn = ask(UpDownSide::Down, 0.50, "dn", clock.now_ms());
+    let a_up = ask(UpDownSide::Up, 0.49, "up", clock.now_ms());
+    let a_dn = ask(UpDownSide::Down, 0.49, "dn", clock.now_ms());
 
     // Spend essentially all free balance on a winning buy.
     assert!(eng
@@ -220,7 +220,7 @@ fn kill_switch_redemption_grace_bug_regression_free_near_zero_with_pending_winne
             Some(&a_dn),
             &ask_lvls,
             &ask_lvls,
-            300,
+            220,
             clock.now_ms(),
             &clock,
         )
@@ -228,7 +228,7 @@ fn kill_switch_redemption_grace_bug_regression_free_near_zero_with_pending_winne
     assert!(eng.inventory().free_balance() <= 0.01);
 
     // Market resolves Up (winner) but redemption has 3s delay: pending redemption should keep kill-switch from firing.
-    eng.resolve_from_closed_candle(slug, "btc-updown-15m-1700000900", 100.0, 101.0, &clock)
+    eng.resolve_from_closed_candle(slug, "btc-updown-5m-1700000300", 100.0, 101.0, &clock)
         .unwrap();
     assert!(eng.inventory().winning_value_pending_redemption_pusd() > 0.0);
     assert!(eng.inventory().check_kill_switch().is_ok(), "must not die during pending redemption gap");
@@ -245,7 +245,7 @@ fn kill_switch_redemption_grace_bug_regression_free_near_zero_with_pending_winne
             Some(&a_dn),
             &ask_lvls,
             &ask_lvls,
-            300,
+            220,
             clock.now_ms(),
             &clock,
         )
@@ -263,7 +263,7 @@ fn kill_switch_redemption_grace_bug_regression_free_near_zero_with_pending_winne
             Some(&a_dn),
             &ask_lvls,
             &ask_lvls,
-            300,
+            220,
             clock.now_ms(),
             &clock,
         )
@@ -286,7 +286,7 @@ fn paper_inventory_round_trip_and_resume_redemption_timer() {
         market_slug: "m1".to_string(),
         side: Side::Up,
         token_id: "t1".to_string(),
-        entry_price: 0.50,
+        entry_price: 0.49,
         net_shares: 3.0,
         fee_shares: 0.0,
         cost_basis_pusd: 1.5,
@@ -355,16 +355,16 @@ fn paper_inventory_unsupported_schema_is_backed_up_and_starts_fresh() {
 fn walk_book_partial_fill_uses_vwap_and_refunds_leftover() {
     let mut clock = ManualClock::new(5_000_000);
     let mut eng = Phase4PaperEngine::new(100.0, 4.0);
-    let slug = "btc-updown-15m-1700000000";
+    let slug = "btc-updown-5m-1700000000";
     let slug_ts = Some(1_700_000_000);
     let kline_start_ms = (1_700_000_000_u64) * 1000;
 
-    let asks_up = [lvl(0.50, 2.0), lvl(0.55, 100.0)];
-    let asks_dn = [lvl(0.50, 100.0)];
+    let asks_up = [lvl(0.49, 2.0), lvl(0.55, 100.0)];
+    let asks_dn = [lvl(0.49, 100.0)];
 
     let s = spot(3.0, 100.0, 100.03, kline_start_ms, clock.now_ms());
-    let a_up = ask(UpDownSide::Up, 0.50, "up", clock.now_ms());
-    let a_dn = ask(UpDownSide::Down, 0.50, "dn", clock.now_ms());
+    let a_up = ask(UpDownSide::Up, 0.49, "up", clock.now_ms());
+    let a_dn = ask(UpDownSide::Down, 0.49, "dn", clock.now_ms());
 
     assert!(eng
         .on_tick(
@@ -375,14 +375,17 @@ fn walk_book_partial_fill_uses_vwap_and_refunds_leftover() {
             Some(&a_dn),
             &asks_up,
             &asks_dn,
-            400,
+            220,
             clock.now_ms(),
             &clock,
         )
         .unwrap());
 
     let lot = eng.inventory().lots_for_market(slug).pop().expect("lot");
-    assert!((lot.cost_basis_pusd - 1.0).abs() < 1e-6, "spent $1 on first level");
+    assert!(
+        (lot.cost_basis_pusd - 0.98).abs() < 1e-6,
+        "spent $0.98 on first level"
+    );
     // Gross ≈2 shares; Crypto fee-in-shares slightly reduces net.
     assert!(lot.net_shares > 1.90 && lot.net_shares < 2.0);
 }
@@ -391,16 +394,16 @@ fn walk_book_partial_fill_uses_vwap_and_refunds_leftover() {
 fn walk_book_respects_limit_price_does_not_eat_higher_levels() {
     let mut clock = ManualClock::new(6_000_000);
     let mut eng = Phase4PaperEngine::new(100.0, 4.0);
-    let slug = "btc-updown-15m-1700000000";
+    let slug = "btc-updown-5m-1700000000";
     let slug_ts = Some(1_700_000_000);
     let kline_start_ms = (1_700_000_000_u64) * 1000;
 
-    let asks_up = [lvl(0.50, 2.0), lvl(0.55, 100.0)];
-    let asks_dn = [lvl(0.50, 100.0)];
+    let asks_up = [lvl(0.49, 2.0), lvl(0.55, 100.0)];
+    let asks_dn = [lvl(0.49, 100.0)];
 
     let s = spot(3.0, 100.0, 100.03, kline_start_ms, clock.now_ms());
-    let a_up = ask(UpDownSide::Up, 0.50, "up", clock.now_ms());
-    let a_dn = ask(UpDownSide::Down, 0.50, "dn", clock.now_ms());
+    let a_up = ask(UpDownSide::Up, 0.49, "up", clock.now_ms());
+    let a_dn = ask(UpDownSide::Down, 0.49, "dn", clock.now_ms());
 
     assert!(eng
         .on_tick(
@@ -411,7 +414,7 @@ fn walk_book_respects_limit_price_does_not_eat_higher_levels() {
             Some(&a_dn),
             &asks_up,
             &asks_dn,
-            400,
+            220,
             clock.now_ms(),
             &clock,
         )
@@ -419,7 +422,7 @@ fn walk_book_respects_limit_price_does_not_eat_higher_levels() {
 
     let lot = eng.inventory().lots_for_market(slug).pop().expect("lot");
     assert!(
-        (lot.entry_price - 0.50).abs() < 1e-9,
+        (lot.entry_price - 0.49).abs() < 1e-9,
         "VWAP stays at first level when limited"
     );
 }
@@ -428,14 +431,14 @@ fn walk_book_respects_limit_price_does_not_eat_higher_levels() {
 fn resolution_uses_closed_candle_not_cached_spot() {
     let mut clock = ManualClock::new(7_000_000);
     let mut eng = Phase4PaperEngine::new(50.0, 4.0);
-    let slug = "btc-updown-15m-1700000000";
+    let slug = "btc-updown-5m-1700000000";
     let slug_ts = Some(1_700_000_000);
     let kline_start_ms = (1_700_000_000_u64) * 1000;
 
-    let asks = [lvl(0.50, 100.0)];
+    let asks = [lvl(0.49, 100.0)];
     let s = spot(5.0, 100.0, 100.05, kline_start_ms, clock.now_ms());
-    let a_up = ask(UpDownSide::Up, 0.50, "up", clock.now_ms());
-    let a_dn = ask(UpDownSide::Down, 0.50, "dn", clock.now_ms());
+    let a_up = ask(UpDownSide::Up, 0.49, "up", clock.now_ms());
+    let a_dn = ask(UpDownSide::Down, 0.49, "dn", clock.now_ms());
     assert!(eng
         .on_tick(
             slug,
@@ -445,7 +448,7 @@ fn resolution_uses_closed_candle_not_cached_spot() {
             Some(&a_dn),
             &asks,
             &asks,
-            300,
+            220,
             clock.now_ms(),
             &clock,
         )
@@ -464,14 +467,14 @@ fn resolution_uses_closed_candle_not_cached_spot() {
 fn loser_lot_purged_from_held_lots_after_resolution() {
     let mut clock = ManualClock::new(8_000_000);
     let mut eng = Phase4PaperEngine::new(50.0, 4.0);
-    let slug = "btc-updown-15m-1700000000";
+    let slug = "btc-updown-5m-1700000000";
     let slug_ts = Some(1_700_000_000);
     let kline_start_ms = (1_700_000_000_u64) * 1000;
 
-    let asks = [lvl(0.50, 100.0)];
+    let asks = [lvl(0.49, 100.0)];
     let s = spot(5.0, 100.0, 100.05, kline_start_ms, clock.now_ms());
-    let a_up = ask(UpDownSide::Up, 0.50, "up", clock.now_ms());
-    let a_dn = ask(UpDownSide::Down, 0.50, "dn", clock.now_ms());
+    let a_up = ask(UpDownSide::Up, 0.49, "up", clock.now_ms());
+    let a_dn = ask(UpDownSide::Down, 0.49, "dn", clock.now_ms());
     assert!(eng
         .on_tick(
             slug,
@@ -481,7 +484,7 @@ fn loser_lot_purged_from_held_lots_after_resolution() {
             Some(&a_dn),
             &asks,
             &asks,
-            300,
+            220,
             clock.now_ms(),
             &clock,
         )
@@ -500,7 +503,7 @@ fn redemption_credits_free_and_scales_max_buys_per_market() {
 
     let mut clock = ManualClock::new(1_000_000);
     let mut inv = InventoryTracker::new_with_free_balance(100.0);
-    let slug = "btc-updown-15m-1700000000";
+    let slug = "btc-updown-5m-1700000000";
 
     inv.commit_partial_fill(
         4.0,

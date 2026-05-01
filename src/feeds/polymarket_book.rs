@@ -1,6 +1,6 @@
 //! Strategy-facing best-ask feed for Polymarket Up/Down markets.
 //!
-//! Phase 2.2 deliverable: turn the raw [`OrderbookSnapshot`] stream from
+//! Phase 2.2 deliverable: turn the raw [`Arc<OrderbookSnapshot>`] stream from
 //! `polymarket::ws` into a normalized "best ask per side" snapshot the
 //! strategy can consume directly.
 //!
@@ -9,6 +9,7 @@
 //! connection. It dedupes on `(price, size)` of the top-of-book ask so
 //! downstream gates only see *changes*.
 
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use tokio::sync::broadcast;
@@ -66,7 +67,7 @@ impl BestAskFeed {
     /// `BestAskSnapshot` whenever the best ask for either side changes.
     ///
     /// The task exits when the upstream broadcast is closed.
-    pub fn start(self, mut book_rx: broadcast::Receiver<OrderbookSnapshot>) -> JoinHandle<()> {
+    pub fn start(self, mut book_rx: broadcast::Receiver<Arc<OrderbookSnapshot>>) -> JoinHandle<()> {
         let Self {
             yes_token_id,
             no_token_id,
@@ -160,32 +161,44 @@ mod tests {
         let _h = feed.start(book_rx);
 
         // Up token: first snapshot -> emit.
-        book_tx.send(snap("YES", vec![(0.55, 100.0)])).unwrap();
+        book_tx
+            .send(Arc::new(snap("YES", vec![(0.55, 100.0)])))
+            .unwrap();
         let s = snap_rx.recv().await.unwrap();
         assert_eq!(s.side, UpDownSide::Up);
         assert!((s.price - 0.55).abs() < 1e-12);
         assert!((s.size - 100.0).abs() < 1e-12);
 
         // Down token: first snapshot -> emit.
-        book_tx.send(snap("NO", vec![(0.45, 50.0)])).unwrap();
+        book_tx
+            .send(Arc::new(snap("NO", vec![(0.45, 50.0)])))
+            .unwrap();
         let s = snap_rx.recv().await.unwrap();
         assert_eq!(s.side, UpDownSide::Down);
         assert!((s.price - 0.45).abs() < 1e-12);
 
         // Unrelated asset -> ignored.
-        book_tx.send(snap("OTHER", vec![(0.5, 10.0)])).unwrap();
+        book_tx
+            .send(Arc::new(snap("OTHER", vec![(0.5, 10.0)])))
+            .unwrap();
 
         // Up token, same top-of-book -> deduped (no emit).
-        book_tx.send(snap("YES", vec![(0.55, 100.0)])).unwrap();
+        book_tx
+            .send(Arc::new(snap("YES", vec![(0.55, 100.0)])))
+            .unwrap();
 
         // Up token, new price -> emit.
-        book_tx.send(snap("YES", vec![(0.56, 80.0)])).unwrap();
+        book_tx
+            .send(Arc::new(snap("YES", vec![(0.56, 80.0)])))
+            .unwrap();
         let s = snap_rx.recv().await.unwrap();
         assert_eq!(s.side, UpDownSide::Up);
         assert!((s.price - 0.56).abs() < 1e-12);
 
         // Up token, same price but different size -> emit (size matters too).
-        book_tx.send(snap("YES", vec![(0.56, 90.0)])).unwrap();
+        book_tx
+            .send(Arc::new(snap("YES", vec![(0.56, 90.0)])))
+            .unwrap();
         let s = snap_rx.recv().await.unwrap();
         assert!((s.size - 90.0).abs() < 1e-12);
     }
@@ -197,10 +210,14 @@ mod tests {
         let _h = feed.start(book_rx);
 
         // Empty asks -> best_ask returns None -> skipped.
-        book_tx.send(snap("YES", vec![])).unwrap();
+        book_tx
+            .send(Arc::new(snap("YES", vec![])))
+            .unwrap();
 
         // Real ask -> emitted.
-        book_tx.send(snap("YES", vec![(0.55, 100.0)])).unwrap();
+        book_tx
+            .send(Arc::new(snap("YES", vec![(0.55, 100.0)])))
+            .unwrap();
         let s = snap_rx.recv().await.unwrap();
         assert!((s.price - 0.55).abs() < 1e-12);
     }

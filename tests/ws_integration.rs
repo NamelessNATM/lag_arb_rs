@@ -2,20 +2,20 @@ use lag_arb_rs::polymarket::{GammaClient, MarketWebSocket};
 use tokio::sync::broadcast;
 
 /// Live integration test:
-/// - discovers the current ETH 15m Up/Down market via Gamma
+/// - discovers the current ETH 5m Up/Down market via Gamma
 /// - extracts a token ID (prefer "up", fall back to first)
 /// - subscribes the Polymarket WS client to that token
 /// - asserts that a snapshot with a sensible mid price arrives within 10s
 #[tokio::test]
 #[ignore]
 async fn polymarket_ws_receives_live_orderbook_snapshot() {
-    // Discover current ETH 15m market and token IDs
+    // Discover current ETH 5m market and token IDs
     let gamma = GammaClient::new_default().expect("failed to construct GammaClient");
     let market = gamma
-        .get_current_15m_market("ETH")
+        .get_current_5m_market("ETH")
         .await
         .expect("Gamma request failed")
-        .expect("no active ETH 15m market returned by Gamma");
+        .expect("no active ETH 5m market returned by Gamma");
 
     let token_map = GammaClient::parse_token_ids(&market).expect("failed to parse token IDs");
     assert!(

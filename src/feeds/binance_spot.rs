@@ -65,7 +65,7 @@ struct BinanceKline {
     /// Kline start time (ms since epoch).
     #[serde(rename = "t")]
     start_time_ms: u64,
-    /// Interval, e.g. "15m".
+    /// Interval, e.g. "5m".
     #[serde(rename = "i")]
     interval: String,
     /// Open price.
@@ -196,7 +196,7 @@ impl BinanceKlineClient {
 }
 
 /// Dual-stream drift feed:
-/// - `kline_15m` provides open + bucket rollover.
+/// - `kline_5m` provides open + bucket rollover.
 /// - `@trade` provides low-latency last price.
 /// Falls back to kline close if trades are stale.
 pub struct BinanceSpotDriftFeed {
@@ -227,7 +227,7 @@ impl BinanceSpotDriftFeed {
 
     /// Spawns internal tasks and returns immediately.
     pub fn start(self, coin: &str, mut trade_rx: broadcast::Receiver<BinanceTick>) {
-        let (mut kline_client, mut kline_rx) = BinanceKlineClient::new(coin, "15m");
+        let (mut kline_client, mut kline_rx) = BinanceKlineClient::new(coin, "5m");
 
         tokio::spawn(async move {
             kline_client.run().await;
@@ -312,7 +312,7 @@ impl BinanceSpotDriftFeed {
     }
 }
 
-/// One-shot: fetch a single 15m kline via Binance REST (used for startup backfill).
+/// One-shot: fetch a single 5m kline via Binance REST (used for startup backfill).
 pub async fn fetch_binance_kline_rest(
     http: &reqwest::Client,
     symbol: &str,
@@ -346,6 +346,49 @@ pub async fn fetch_binance_kline_rest(
     Ok((open, close))
 }
 
+/// One-shot: fetch a range of klines via Binance REST.
+/// Returns `(open, close)` pairs in ascending time order.
+pub async fn fetch_binance_klines_rest(
+    http: &reqwest::Client,
+    symbol: &str,
+    interval: &str,
+    start_time_ms: u64,
+    limit: u16,
+) -> Result<Vec<(f64, f64)>, String> {
+    if limit == 0 {
+        return Ok(Vec::new());
+    }
+    let url = format!(
+        "https://api.binance.com/api/v3/klines?symbol={}&interval={}&startTime={}&limit={}",
+        symbol, interval, start_time_ms, limit
+    );
+    let text = http
+        .get(&url)
+        .send()
+        .await
+        .map_err(|e| e.to_string())?
+        .error_for_status()
+        .map_err(|e| e.to_string())?
+        .text()
+        .await
+        .map_err(|e| e.to_string())?;
+    let v: serde_json::Value =
+        serde_json::from_str(&text).map_err(|e| format!("klines json: {e}"))?;
+    let rows = v.as_array().ok_or_else(|| "klines not array".to_string())?;
+    let mut out: Vec<(f64, f64)> = Vec::with_capacity(rows.len());
+    for row in rows {
+        let Some(arr) = row.as_array() else {
+            continue;
+        };
+        let open_s = arr.get(1).and_then(|x| x.as_str()).ok_or("open")?;
+        let close_s = arr.get(4).and_then(|x| x.as_str()).ok_or("close")?;
+        let open: f64 = open_s.parse().map_err(|_| "open parse".to_string())?;
+        let close: f64 = close_s.parse().map_err(|_| "close parse".to_string())?;
+        out.push((open, close));
+    }
+    Ok(out)
+}
+
 fn now_ms() -> u64 {
     use std::time::{SystemTime, UNIX_EPOCH};
     SystemTime::now()
@@ -374,7 +417,7 @@ mod tests {
             "t":1710000000000,
             "T":1710000899999,
             "s":"BTCUSDT",
-            "i":"15m",
+            "i":"5m",
             "f":0,
             "L":0,
             "o":"100.0",
@@ -386,7 +429,7 @@ mod tests {
         let msg: BinanceKlineMessage = serde_json::from_str(json).expect("parse kline");
         assert_eq!(msg.event_time_ms, 1710000000000);
         assert_eq!(msg.kline.start_time_ms, 1710000000000);
-        assert_eq!(msg.kline.interval, "15m");
+        assert_eq!(msg.kline.interval, "5m");
         assert_eq!(msg.kline.open, "100.0");
         assert_eq!(msg.kline.close, "101.0");
         assert!(!msg.kline.is_final);

@@ -272,9 +272,9 @@ fn parse_event(value: Value, subscribed: &HashSet<String>) -> Option<ParsedEvent
 pub struct MarketWebSocket {
     url: String,
     /// Latest order books per asset_id, shared for synchronous reads.
-    pub orderbooks: Arc<RwLock<HashMap<String, OrderbookSnapshot>>>,
+    pub orderbooks: Arc<RwLock<HashMap<String, Arc<OrderbookSnapshot>>>>,
     /// Broadcast channel for streaming snapshots to strategies.
-    pub book_tx: broadcast::Sender<OrderbookSnapshot>,
+    pub book_tx: broadcast::Sender<Arc<OrderbookSnapshot>>,
     /// Optional lossy raw event capture stream (Phase 5).
     capture_tx: Option<OrderbookCaptureTx>,
 }
@@ -282,7 +282,7 @@ pub struct MarketWebSocket {
 impl MarketWebSocket {
     /// Create a new `MarketWebSocket` using the default market URL.
     ///
-    /// The caller supplies a `broadcast::Sender<OrderbookSnapshot>`; typical
+    /// The caller supplies a `broadcast::Sender<Arc<OrderbookSnapshot>>`; typical
     /// usage is:
     ///
     /// ```ignore
@@ -292,7 +292,7 @@ impl MarketWebSocket {
     ///     ws.run(&token_ids).await;
     /// });
     /// ```
-    pub fn new(url: Option<String>, book_tx: broadcast::Sender<OrderbookSnapshot>) -> Self {
+    pub fn new(url: Option<String>, book_tx: broadcast::Sender<Arc<OrderbookSnapshot>>) -> Self {
         Self::new_with_books(url, book_tx, Arc::new(RwLock::new(HashMap::new())))
     }
 
@@ -300,8 +300,8 @@ impl MarketWebSocket {
     /// so strategies can read the latest ladder without awaiting WS internals.
     pub fn new_with_books(
         url: Option<String>,
-        book_tx: broadcast::Sender<OrderbookSnapshot>,
-        orderbooks: Arc<RwLock<HashMap<String, OrderbookSnapshot>>>,
+        book_tx: broadcast::Sender<Arc<OrderbookSnapshot>>,
+        orderbooks: Arc<RwLock<HashMap<String, Arc<OrderbookSnapshot>>>>,
     ) -> Self {
         let capture_tx = match std::env::var("ORDERBOOK_CAPTURE").ok().as_deref() {
             Some("1") | Some("true") | Some("TRUE") => {
@@ -324,7 +324,7 @@ impl MarketWebSocket {
     }
 
     /// Convenience to create a new receiver subscribed to `book_tx`.
-    pub fn subscribe(&self) -> broadcast::Receiver<OrderbookSnapshot> {
+    pub fn subscribe(&self) -> broadcast::Receiver<Arc<OrderbookSnapshot>> {
         self.book_tx.subscribe()
     }
 
@@ -479,7 +479,9 @@ impl MarketWebSocket {
             ParsedEvent::PriceChange { market, changes } => {
                 let mut guard = self.orderbooks.write().await;
                 for change in changes {
-                    if let Some(existing) = guard.get_mut(&change.asset_id) {
+                    if let Some(existing_arc) = guard.get_mut(&change.asset_id) {
+                        let existing = Arc::make_mut(existing_arc);
+
                         let levels = if change.side == "BUY" || change.side == "BID" {
                             &mut existing.bids
                         } else {
@@ -509,7 +511,7 @@ impl MarketWebSocket {
                                 .sort_by(|a, b| a.price.partial_cmp(&b.price).unwrap());
                         }
 
-                        let _ = self.book_tx.send(existing.clone());
+                        let _ = self.book_tx.send(Arc::clone(existing_arc));
                     } else {
                         // No full `book` snapshot yet for this asset: seed from this delta so
                         // downstream strategies still receive a usable book (otherwise one side
@@ -531,8 +533,9 @@ impl MarketWebSocket {
                             continue;
                         }
                         let aid = change.asset_id.clone();
-                        guard.insert(aid, snap.clone());
-                        let _ = self.book_tx.send(snap);
+                        let arc_snap = Arc::new(snap);
+                        guard.insert(aid, Arc::clone(&arc_snap));
+                        let _ = self.book_tx.send(arc_snap);
                     }
                 }
             }
@@ -546,15 +549,15 @@ impl MarketWebSocket {
         let is_price_change_synthetic = snapshot.bids.iter().all(|b| b.size == 0.0)
             && snapshot.asks.iter().all(|a| a.size == 0.0);
 
-        let final_snapshot = {
+        let final_arc = {
             let mut guard = self.orderbooks.write().await;
             let is_first = !guard.contains_key(&asset_id);
 
-            let merged = if is_price_change_synthetic {
+            let merged_arc = if is_price_change_synthetic {
                 // Preserve depth/size from last real book snapshot.
                 // Only update best bid/ask price on the top level.
-                if let Some(existing) = guard.get(&asset_id) {
-                    let mut merged = existing.clone();
+                if let Some(existing_arc) = guard.get_mut(&asset_id) {
+                    let merged = Arc::make_mut(existing_arc);
                     merged.timestamp = snapshot.timestamp;
 
                     // Update best bid price if we have one
@@ -573,27 +576,27 @@ impl MarketWebSocket {
                             merged.asks = snapshot.asks.clone();
                         }
                     }
-                    merged
+                    Arc::clone(existing_arc)
                 } else {
                     // No existing snapshot yet, use as-is
-                    snapshot
+                    Arc::new(snapshot)
                 }
             } else {
                 // Real book event — use directly
-                snapshot
+                Arc::new(snapshot)
             };
 
-            guard.insert(asset_id.clone(), merged.clone());
+            guard.insert(asset_id.clone(), Arc::clone(&merged_arc));
             if is_first {
                 eprintln!(
                     "Polymarket WS: first snapshot received for asset {} in market {}",
                     asset_id, market
                 );
             }
-            merged
+            merged_arc
         };
 
-        let _ = self.book_tx.send(final_snapshot);
+        let _ = self.book_tx.send(final_arc);
     }
 }
 
@@ -606,7 +609,7 @@ mod tests {
         let json = serde_json::json!({
             "event_type": "book",
             "asset_id": "token123",
-            "market": "ETH-15m",
+            "market": "ETH-5m",
             "timestamp": "1700000000",
             "bids": [
                 { "price": "0.40", "size": "10" },

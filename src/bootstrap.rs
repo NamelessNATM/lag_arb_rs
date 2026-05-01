@@ -24,7 +24,7 @@ pub fn spawn_binance(coin: &str) -> broadcast::Receiver<BinanceTick> {
     rx
 }
 
-/// Spawn Binance trades + 15m kline feed and emit `SpotPriceSnapshot` for drift-from-open,
+/// Spawn Binance trades + 5m kline feed and emit `SpotPriceSnapshot` for drift-from-open,
 /// plus closed-candle events via the returned [`ClosedKline`] receiver (subscribe before `start`).
 pub fn spawn_binance_spot_snapshots(
     coin: &str,

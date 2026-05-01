@@ -21,7 +21,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use sha2::Sha256;
 use thiserror::Error;
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, RwLock};
 use tokio_tungstenite::{connect_async, tungstenite::Message};
 
 use super::signer::{ExchangeOrder, OrderSigner};
@@ -53,6 +53,8 @@ pub enum ClobSubmitError {
 /// for each retry attempt **after** the initial submit. Length = number of
 /// retries; total HTTP attempts = `1 + RETRY_BACKOFFS_MS.len()`.
 const RETRY_BACKOFFS_MS: [u64; 2] = [100, 300];
+/// Cache lifetime for token metadata preflight (`tick-size`, `neg-risk`).
+const TOKEN_META_TTL_MS: u128 = 300_000; // 5 minutes
 
 const USER_WS_URL: &str = "wss://ws-subscriptions-clob.polymarket.com/ws/user";
 
@@ -78,6 +80,13 @@ struct DeriveApiKeyResponse {
     passphrase: String,
 }
 
+#[derive(Debug, Clone)]
+struct TokenMetaCacheEntry {
+    tick_size: String,
+    neg_risk: bool,
+    fetched_at_ms: u128,
+}
+
 pub struct LiveClob {
     http: reqwest::Client,
     host: String,
@@ -88,6 +97,7 @@ pub struct LiveClob {
     builder_code: B256,
     creds: ApiCreds,
     order_onchain_nonce: AtomicU64,
+    token_meta_cache: RwLock<HashMap<String, TokenMetaCacheEntry>>,
 }
 
 impl LiveClob {
@@ -127,6 +137,7 @@ impl LiveClob {
                     .map(|d| d.as_millis() as u64)
                     .unwrap_or(1),
             ),
+            token_meta_cache: RwLock::new(HashMap::new()),
         })
     }
 
@@ -189,6 +200,37 @@ impl LiveClob {
         Ok(v.get("neg_risk").and_then(|x| x.as_bool()).unwrap_or(false))
     }
 
+    async fn get_token_meta_cached(&self, token_id: &str) -> Result<(String, bool), ClobSubmitError> {
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0);
+        {
+            let guard = self.token_meta_cache.read().await;
+            if let Some(entry) = guard.get(token_id) {
+                let age_ms = now_ms.saturating_sub(entry.fetched_at_ms);
+                if age_ms <= TOKEN_META_TTL_MS {
+                    return Ok((entry.tick_size.clone(), entry.neg_risk));
+                }
+            }
+        }
+
+        let (tick_size, neg_risk) = tokio::try_join!(self.get_tick_size(token_id), self.get_neg_risk(token_id))
+            .map_err(|e| ClobSubmitError::Network(format!("token preflight: {e}")))?;
+
+        let mut guard = self.token_meta_cache.write().await;
+        guard.insert(
+            token_id.to_string(),
+            TokenMetaCacheEntry {
+                tick_size: tick_size.clone(),
+                neg_risk,
+                fetched_at_ms: now_ms,
+            },
+        );
+
+        Ok((tick_size, neg_risk))
+    }
+
     /// GTC limit buy with `postOnly = false`. Returns REST `orderID` on success.
     pub async fn post_limit_buy(
         &self,
@@ -243,14 +285,7 @@ impl LiveClob {
         post_only: bool,
         order_type: &str,
     ) -> Result<(String, u128), ClobSubmitError> {
-        let tick_size = self
-            .get_tick_size(token_id)
-            .await
-            .map_err(|e| ClobSubmitError::Network(format!("get_tick_size: {e}")))?;
-        let neg_risk = self
-            .get_neg_risk(token_id)
-            .await
-            .map_err(|e| ClobSubmitError::Network(format!("get_neg_risk: {e}")))?;
+        let (tick_size, neg_risk) = self.get_token_meta_cached(token_id).await?;
 
         let exchange_addr: Address = Address::from_str(if neg_risk {
             EXCHANGE_NEG_RISK_MAINNET

@@ -262,12 +262,12 @@ pub struct MarketManager {
     current_market: Arc<tokio::sync::RwLock<Option<MarketInfo>>>,
 
     /// Broadcast channel for orderbook snapshots (proxied from the WS client).
-    pub book_tx: broadcast::Sender<OrderbookSnapshot>,
+    pub book_tx: broadcast::Sender<Arc<OrderbookSnapshot>>,
     /// Broadcast channel for market changes `(old_slug, new_slug)`.
     pub market_change_tx: broadcast::Sender<(String, String)>,
 
     /// Latest books keyed by asset id (shared with [`MarketWebSocket`]); read via [`Self::current_orderbook`] using [`RwLock::try_read`] only.
-    orderbooks: Arc<RwLock<HashMap<String, OrderbookSnapshot>>>,
+    orderbooks: Arc<RwLock<HashMap<String, Arc<OrderbookSnapshot>>>>,
 
     poller_handle: Option<JoinHandle<()>>,
 }
@@ -310,7 +310,7 @@ impl MarketManager {
     /// Uses [`RwLock::try_read`] only: **never** waits on the WS writer task. If the lock is
     /// contended (reconnect / burst traffic), returns `None` and callers must fall back to
     /// top-of-book execution ([`crate::feeds::polymarket_book::BestAskSnapshot`]).
-    pub fn current_orderbook(&self, asset_id: &str) -> Option<OrderbookSnapshot> {
+    pub fn current_orderbook(&self, asset_id: &str) -> Option<Arc<OrderbookSnapshot>> {
         let guard = self.orderbooks.try_read().ok()?;
         guard.get(asset_id).cloned()
     }
@@ -339,7 +339,7 @@ impl MarketManager {
     }
 
     /// Subscribe to orderbook snapshots.
-    pub fn subscribe_books(&self) -> broadcast::Receiver<OrderbookSnapshot> {
+    pub fn subscribe_books(&self) -> broadcast::Receiver<Arc<OrderbookSnapshot>> {
         self.book_tx.subscribe()
     }
 
@@ -410,11 +410,11 @@ struct PollerContext {
     market_duration: MarketDuration,
     interval: Duration,
     current_market: Arc<tokio::sync::RwLock<Option<MarketInfo>>>,
-    book_tx: broadcast::Sender<OrderbookSnapshot>,
+    book_tx: broadcast::Sender<Arc<OrderbookSnapshot>>,
     market_change_tx: broadcast::Sender<(String, String)>,
     auto_switch: bool,
     prefer_upcoming_5m: bool,
-    orderbooks: Arc<RwLock<HashMap<String, OrderbookSnapshot>>>,
+    orderbooks: Arc<RwLock<HashMap<String, Arc<OrderbookSnapshot>>>>,
 }
 
 async fn discover_gamma_as_market_info(

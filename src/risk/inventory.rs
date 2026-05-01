@@ -123,11 +123,16 @@ pub struct PendingBinanceResolution {
     pub slug_ts_secs: i64,
 }
 
-/// Counts lots resolved in [`InventoryTracker::mark_market_resolved`].
+/// Economics + counts from [`InventoryTracker::mark_market_resolved`].
 #[derive(Debug, Clone, Copy, Default)]
 pub struct ResolutionSummary {
     pub resolved_winner_lots: u32,
     pub resolved_loser_lots: u32,
+    /// Sum of `cost_basis_pusd` on all lots in this market (premium deployed).
+    pub resolved_total_basis_pusd: f64,
+    /// Net dollars once winners redeem: `winner_shares - winner_basis - loser_basis`
+    /// (matches incremental `realized_pnl_pusd` booked from loser write-off + redemptions).
+    pub resolved_expected_net_pnl_pusd: f64,
 }
 
 /// Paper inventory / wallet model.
@@ -425,9 +430,14 @@ impl InventoryTracker {
 
         self.clear_pending_binance_resolution_for_slug(slug);
 
+        let resolved_total_basis_pusd = winner_basis + loser_basis;
+        let resolved_expected_net_pnl_pusd = winner_shares - winner_basis - loser_basis;
+
         Ok(ResolutionSummary {
             resolved_winner_lots,
             resolved_loser_lots,
+            resolved_total_basis_pusd,
+            resolved_expected_net_pnl_pusd,
         })
     }
 

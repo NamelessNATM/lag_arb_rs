@@ -9,7 +9,7 @@
 - **Dynamic r config**: Added `PACE_EDGE_R_NORMAL` (default `1.10`, ≥ 1.0) and `PACE_EDGE_R_BOOST` (default `1.20`, ≥ 1.0). These only affect edge gating when the bot is ahead of its per-slot spend schedule.
 - **Signal wiring**: Reordered `try_trade` to compute `buy_count` before signal eval so pace-aware gating uses current cap usage; aligned `sync_status` and `Phase4PaperEngine::on_tick` to the same edge/pacing inputs.
 - **Throttles / freshness**: Removed the **750 ms** post-trade cooldown in `try_trade` and removed the **2 s** spot/ask staleness gate (`SpotStale` / `AskStale`) from signal evaluation. Phase 5 / TUI `data_ok` now means “spot + favored best ask are present,” not “within 2 s.”
-- **Time-left (τ)**: Removed the upper bound that blocked trading early in the 15m window (previously `τ > 600s`); the bot still **does not trade in the final 120 seconds** before market end (`τ < 120s`).
+- **Time-left (τ)**: Updated the τ gate to block the **first 60 seconds** of the window (no early-window trading). For 5m cadence this is `τ > 240s` (too early) and trading requires `0 < τ ≤ 240s`.
 - **Drift sign**: Removed the restriction that rejected **negative drift** (`d < 0`) and only allowed buying on `d > 0`. The strategy now favors **Up** when `d > 0` and **Down** when `d < 0`, requiring finite `d` with `d ≠ 0` (no drift magnitude band).
 
 ### Local reset
@@ -54,8 +54,20 @@ Explicitly **still deferred** (unchanged): latency injection, network jitter/fau
 - Implemented a decoupled architecture:
   - UDP receiver task updates a `tokio::sync::watch` channel with the latest `StatusSnapshot` (malformed packets are silently dropped).
   - Fixed-rate render loop at **15 FPS** (`tokio::time::interval`) draws the latest snapshot, removing burst-driven jitter.
-  - TUI maintains its own local history (`VecDeque<f64>`) for **PnL** and **drift** sparklines/graphs.
+  - TUI maintains its own local history (`VecDeque<f64>`) for **PnL** and **drift**, rendered as **Ratatui `Chart`** line graphs (see **TUI dashboard — layout fixes, line charts, and strategy metrics** below).
 - Added robust terminal lifecycle handling (raw mode + alternate screen init, guaranteed cleanup on exit) so terminals don’t get stuck after closing the TUI.
+
+### TUI dashboard — layout fixes, line charts, and strategy metrics (2026-04)
+
+- **Layout / readability (SSH & small terminals):** Increased fixed row heights for the **header** and **algorithm gates** bands so wrapped text no longer collided with the next panel; removed **word-wrap** on the **header** and **account & risk** paragraphs where a fixed row height caused overlap.
+- **Market overview feeds row:** Replaced incorrect stringification of nested `Line` widgets in the “Feeds” line (broken `to_string()` / debug output) with an explicit **`Span`**-based line for `trade_ws` and `kline_15m` age indicators (`src/tui.rs`).
+- **Charts:** Dropped `Sparkline` (and an interim single-row ASCII trend) in favor of **`Chart` + `Dataset` + `GraphType::Line`** with **`Marker::Dot`** so curves read as true **line graphs** without braille-only “solid block” artifacts. Axes use sample index (x) and value (y); PnL and drift each occupy half of the right-hand metrics column (`src/tui.rs`).
+- **`UiHistory`:** Added **`pnl_line`** and **`drift_line`** as `Vec<(f64, f64)>` time-series built in `src/bin/tui.rs`; **`HistorySeries`** now stores only **min/max** for chart titles (removed internal scaled `u64` buffers used by the old sparkline).
+- **`StatusSnapshot` / UDP payload (`src/status.rs`):** Added **`ev_per_usd_staked`** (ratio `(fair - ask) / ask`), **`realized_ev_per_usd_session`** (aggregate net PnL from resolutions ÷ total settled premium this session), **`lots_won_session`**, **`lots_lost_session`**, **`avg_edge_at_fills`**, **`edge_capture_fill_count`** for the metrics strip.
+- **Inventory (`src/risk/inventory.rs`):** **`ResolutionSummary`** now carries **`resolved_total_basis_pusd`** and **`resolved_expected_net_pnl_pusd`** so the strategy can accumulate realized EV/\$ without relying on model **`fair_edge`** (which may be absent after rollover when gates fail).
+- **Strategy (`src/strategy.rs`):** **`execute_buy`** now takes **`signal_edge`**; on each successful fill (paper lot committed or live order accepted), the session running sum/count feeds **`avg_edge_at_fills`**; **`sync_status`** populates win/loss counts from **`TradingStats`**, computes **`ev_per_usd_staked`** when model edge and favored ask are available, and **`realized_ev_per_usd_session`** when at least one market has resolved this session.
+- **Metrics strip labels (`src/tui.rs`):** **Edge (fair-ask)**, **EV / $ premium** (model **`=edge/ask`** when tradeable; otherwise **`realized / settled stake`** after resolutions), **Win rate (lots)** with resolved W/L counts, **Avg edge (fills)** with **`n=`** sample size.
+- **Compatibility:** `StatusSnapshot` bincode layout changed; **rebuild and run matching `bot` + `tui` binaries** together after pulling.
 
 ### Phase 5 — Master launcher (process orchestration)
 
@@ -88,9 +100,9 @@ Explicitly **still deferred** (unchanged): latency injection, network jitter/fau
 - Strategy gates trades on:
   - slug prefix `btc-updown-15m-*` only
   - drift finite and non-zero; **sign** selects the favored side (Up when \(d>0\), Down when \(d<0\))
-  - time-left \(τ \ge 120\) seconds (no trades in the final two minutes; no upper \(τ\) cap)
+  - time-left \(0 < τ \le 240\) seconds (no trades in the first minute of a 5m window)
   - data freshness: spot age ≤ 2s and best-ask age ≤ 2s
-  - price ceiling: best ask ≤ 0.99
+  - price ceiling: best ask ≤ 0.49
   - edge floor: `(fair - best_ask) >= edge_floor` (CLI flag, default 0.01)
 - Added pinned Python/scipy numeric reference tests to lock both the formula and calibration against drift.
 

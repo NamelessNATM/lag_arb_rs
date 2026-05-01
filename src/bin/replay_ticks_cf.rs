@@ -1,4 +1,4 @@
-//! Replay Phase5 tick CSV under counterfactual gate configs (drift band, tau floor).
+//! Replay Phase5 tick CSV under counterfactual gate configs (drift band, tau ceiling).
 //!
 //! Usage:
 //!   cargo run --release --bin replay_ticks_cf -- state/logs/phase5/ticks_2026-04-28.csv
@@ -16,12 +16,20 @@ struct QuoteFingerprint {
     time_left_bucket_s: i64,
 }
 
-const BTC_15M_PARAMS: FairPriceParams = FairPriceParams {
-    sigma_bps_per_sqrt_s: 0.373367,
-    mu_bps_per_s: -0.000153,
+const BTC_5M_PARAMS: FairPriceParams = FairPriceParams {
+    sigma_bps_per_sqrt_s: 0.581,
+    mu_bps_per_s: 0.0,
 };
 
-const PRICE_CEILING: f64 = 0.99;
+#[cfg(test)]
+use static_assertions::const_assert;
+
+#[cfg(test)]
+const_assert!(BTC_5M_PARAMS.sigma_bps_per_sqrt_s == 0.581);
+#[cfg(test)]
+const_assert!(BTC_5M_PARAMS.mu_bps_per_s == 0.0);
+
+const PRICE_CEILING: f64 = 0.49;
 
 #[derive(Clone, Copy)]
 struct Scenario {
@@ -29,23 +37,27 @@ struct Scenario {
     drift_min_bps: f64,
     drift_max_bps: f64,
     allow_zero_drift: bool,
-    tau_min_s: i64,
+    tau_max_s: i64,
 }
+
+const WINDOW_SEC: i64 = 300;
+const TRADABLE_HEAD_SEC: i64 = 60;
+const TAU_MAX_S: i64 = WINDOW_SEC - TRADABLE_HEAD_SEC;
 
 const SCENARIOS: &[Scenario] = &[
     Scenario {
-        name: "A drift[1,10] tau>=120",
+        name: "A drift[1,10] tau<=240",
         drift_min_bps: 1.0,
         drift_max_bps: 10.0,
         allow_zero_drift: false,
-        tau_min_s: 120,
+        tau_max_s: TAU_MAX_S,
     },
     Scenario {
-        name: "B drift[0,10] tau>=120",
+        name: "B drift[0,10] tau<=240",
         drift_min_bps: 0.0,
         drift_max_bps: 10.0,
         allow_zero_drift: true,
-        tau_min_s: 120,
+        tau_max_s: TAU_MAX_S,
     },
 ];
 
@@ -58,7 +70,7 @@ fn time_left_bucket_30s(tau_s: i64) -> i64 {
 }
 
 fn slug_ts_from_slug(slug: &str) -> Option<i64> {
-    slug.strip_prefix("btc-updown-15m-")?
+    slug.strip_prefix("btc-updown-5m-")?
         .parse::<i64>()
         .ok()
 }
@@ -122,7 +134,7 @@ fn replay_scenario(
 
     for (record, _ts) in rows {
         let slug = match field_str(record, headers, "market_slug") {
-            Some(s) if s.starts_with("btc-updown-15m-") => s,
+            Some(s) if s.starts_with("btc-updown-5m-") => s,
             _ => continue,
         };
 
@@ -152,7 +164,7 @@ fn replay_scenario(
             None => continue,
         };
 
-        if tau_s < sc.tau_min_s {
+        if !(tau_s > 0 && tau_s <= sc.tau_max_s) {
             continue;
         }
 
@@ -168,7 +180,7 @@ fn replay_scenario(
             continue;
         }
 
-        let fair = match fair_price_up(d, tau_s as f64, BTC_15M_PARAMS) {
+        let fair = match fair_price_up(d, tau_s as f64, BTC_5M_PARAMS) {
             Some(v) => v,
             None => continue,
         };
@@ -212,7 +224,7 @@ fn main() -> anyhow::Result<()> {
 
     println!("Replay: {} ({} rows)", path.display(), rows.len());
     println!(
-        "Note: historical Phase5 CSVs may only contain tau in [120s,600s]; replays still apply tau>=120 like the live bot.\n"
+        "Note: τ is a time-left field; live gating blocks the first 60s of a 5m window (tau>240s), so replays apply tau<=240.\n"
     );
     for sc in SCENARIOS {
         let n = replay_scenario(&rows, &headers, *sc);

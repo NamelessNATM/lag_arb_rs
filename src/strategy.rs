@@ -15,7 +15,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::config::Config;
 use crate::execution::{execute_intent, LiveExecMode, OrderIntent};
-use crate::feeds::binance_spot::{fetch_binance_kline_rest, ClosedKline, SpotPriceSnapshot};
+use crate::feeds::binance_spot::{
+    fetch_binance_kline_rest, fetch_binance_klines_rest, ClosedKline, SpotPriceSnapshot,
+};
 use crate::feeds::polymarket_book::{BestAskFeed, BestAskSnapshot};
 use crate::polymarket::{
     walk_book_for_fak_buy, ClobClient, ClobError, LiveClob, MarketInfo, MarketManager,
@@ -31,26 +33,37 @@ use crate::risk::inventory_persist;
 use crate::logging::phase5_csv::{ErrorClass, Phase5CsvLogger, Phase5OrderRow, Phase5TickRow};
 use crate::logging::resolution_audit::{ResolutionAuditLogger, ResolutionAuditRow, ResolvedVia};
 
-const BTC_15M_SLUG_PREFIX: &str = "btc-updown-15m-";
-const WINDOW_SEC: i64 = 900;
-const TRADABLE_TAIL_SEC: i64 = 120; // matches TAU_MIN_S (no trade in final 120s)
-const TRADABLE_SPAN_SEC: f64 = (WINDOW_SEC - TRADABLE_TAIL_SEC) as f64;
-const TAU_MIN_S: i64 = 120;
+const BTC_5M_SLUG_PREFIX: &str = "btc-updown-5m-";
+const WINDOW_SEC: i64 = 300;
+/// Do not trade during the first N seconds of the window.
+const TRADABLE_HEAD_SEC: i64 = 60;
+/// Latest (largest) τ allowed for trading; τ is seconds remaining until end.
+const TAU_MAX_S: i64 = WINDOW_SEC - TRADABLE_HEAD_SEC;
+const TRADABLE_SPAN_SEC: f64 = (WINDOW_SEC - TRADABLE_HEAD_SEC) as f64;
 const DRIFT_MIN_BPS: f64 = 0.0;
 const DRIFT_MAX_BPS: f64 = f64::INFINITY;
-const PRICE_CEILING: f64 = 0.99;
+const PRICE_CEILING: f64 = 0.49;
 const STATUS_UDP_ADDR: &str = "127.0.0.1:42069";
 
 const FIRST_BUY_PUSD: f64 = 4.00;
 const FOLLOW_ON_BUY_PUSD: f64 = 2.50;
 const MIN_TARGET_NET_SHARES: f64 = 5.0;
-const MAX_NOTIONAL_PER_TRADE_PUSD: f64 = 7.0;
+/// Absolute hard ceiling on notional per fill (additional balance-aware cap applies too).
+const MAX_NOTIONAL_PER_TRADE_PUSD: f64 = 40.0;
 const REDEMPTION_DELAY: std::time::Duration = std::time::Duration::from_secs(3);
 
-const BTC_15M_PARAMS: FairPriceParams = FairPriceParams {
-    sigma_bps_per_sqrt_s: 0.373367,
-    mu_bps_per_s: -0.000153,
+const BTC_5M_PARAMS: FairPriceParams = FairPriceParams {
+    sigma_bps_per_sqrt_s: 0.581,
+    mu_bps_per_s: 0.0,
 };
+
+#[cfg(test)]
+use static_assertions::const_assert;
+
+#[cfg(test)]
+const_assert!(BTC_5M_PARAMS.sigma_bps_per_sqrt_s == 0.581);
+#[cfg(test)]
+const_assert!(BTC_5M_PARAMS.mu_bps_per_s == 0.0);
 
 #[derive(Debug, Error)]
 pub enum StrategyError {
@@ -165,6 +178,14 @@ pub struct LagArbStrategy {
     session_start_kill_check_pusd: f64,
     session_start_realized_pnl_pusd: f64,
 
+    /// Sum of `eval.edge` (fair − ask) at each successful fill this process (for TUI avg).
+    session_edge_capture_sum: f64,
+    session_edge_capture_n: u32,
+
+    /// Aggregates from [`ResolutionSummary`] for realized EV/$ on settled premium this session.
+    session_resolved_stake_pusd: f64,
+    session_resolved_net_pnl_pusd: f64,
+
     market_manager: std::sync::Arc<MarketManager>,
     clob: ClobClient,
     /// Live CLOB executor for non-paper mode. `None` in paper mode (and `execute_buy`
@@ -172,7 +193,7 @@ pub struct LagArbStrategy {
     live_clob: Option<Arc<LiveClob>>,
 
     spot_rx: broadcast::Receiver<SpotPriceSnapshot>,
-    book_rx: broadcast::Receiver<OrderbookSnapshot>,
+    book_rx: broadcast::Receiver<Arc<OrderbookSnapshot>>,
     best_ask_rx: broadcast::Receiver<BestAskSnapshot>,
     best_ask_task: Option<JoinHandle<()>>,
     market_change_rx: broadcast::Receiver<(String, String)>,
@@ -244,8 +265,8 @@ fn time_left_bucket_30s(tau_s: i64) -> i64 {
     (((tau_s as f64) / 30.0).round() as i64) * 30
 }
 
-/// Capital-scaled max BUY fills per market: `budget = available_balance / safety_factor`,
-/// then `1 + floor((budget - FIRST_BUY) / FOLLOW_ON)` when `budget >= FIRST_BUY`.
+/// Capital-scaled max BUY fills per market: compute a balance-based cap and clamp it to a
+/// realistic range for a 5m market (avoid runaway fill loops).
 pub fn max_buys_per_market(available_balance: f64, safety_factor: f64) -> u32 {
     if !(available_balance.is_finite() && safety_factor.is_finite()) {
         return 0;
@@ -253,13 +274,16 @@ pub fn max_buys_per_market(available_balance: f64, safety_factor: f64) -> u32 {
     if safety_factor <= 0.0 {
         return 0;
     }
-    let budget = available_balance / safety_factor;
-    if budget < FIRST_BUY_PUSD {
+    let budget = (available_balance / safety_factor).max(0.0);
+    if !(budget > 0.0) {
         return 0;
     }
-    let remaining = (budget - FIRST_BUY_PUSD).max(0.0);
-    let follow = (remaining / FOLLOW_ON_BUY_PUSD).floor() as u32;
-    1 + follow
+    // If we can't even cover the first minimum buy, disable trading for this market.
+    if budget + 1e-9 < FIRST_BUY_PUSD {
+        return 0;
+    }
+    let raw = 1.0 + 1.0 * budget.sqrt();
+    raw.floor().clamp(4.0, 60.0) as u32
 }
 
 #[derive(Debug, Clone)]
@@ -371,6 +395,10 @@ impl LagArbStrategy {
             gamma_resolution_rx,
             session_start_kill_check_pusd,
             session_start_realized_pnl_pusd,
+            session_edge_capture_sum: 0.0,
+            session_edge_capture_n: 0,
+            session_resolved_stake_pusd: 0.0,
+            session_resolved_net_pnl_pusd: 0.0,
             market_manager,
             clob,
             live_clob,
@@ -449,7 +477,7 @@ impl LagArbStrategy {
         let _ = self.udp_sock.send_to(&bytes, STATUS_UDP_ADDR);
     }
 
-    /// After inventory load: REST-fetch Binance klines for stale held positions (`slug_ts` older than 15m).
+    /// After inventory load: REST-fetch Binance klines for stale held positions (`slug_ts` older than 5m).
     pub async fn bootstrap_binance_resolution_backfill(&mut self) {
         let http = reqwest::Client::new();
         let sym = crate::binance::coin_to_stream_symbol(&self.cfg.coin).to_uppercase();
@@ -461,7 +489,7 @@ impl LagArbStrategy {
             .iter()
             .filter_map(|l| {
                 let ts = slug_ts_from_slug(&l.market_slug)?;
-                if ts < now - 900 {
+                if ts < now - 300 {
                     Some(l.market_slug.clone())
                 } else {
                     None
@@ -470,7 +498,7 @@ impl LagArbStrategy {
             .collect();
 
         for p in self.inv.pending_binance_resolution().to_vec() {
-            if p.slug_ts_secs < now - 900 {
+            if p.slug_ts_secs < now - 300 {
                 targets.insert(p.market_slug.clone());
             }
         }
@@ -479,14 +507,14 @@ impl LagArbStrategy {
             let Some(ts) = slug_ts_from_slug(&slug) else {
                 continue;
             };
-            if ts >= now - 900 {
+            if ts >= now - 300 {
                 continue;
             }
             let start_ms = (ts as u64).saturating_mul(1000);
             let mut last_err: Option<String> = None;
             let mut ok = false;
             for attempt in 0_u32..5 {
-                match fetch_binance_kline_rest(&http, &sym, "15m", start_ms).await {
+                match fetch_binance_kline_rest(&http, &sym, "5m", start_ms).await {
                     Ok((open, close)) => {
                         let _ = self
                             .on_closed_kline(ClosedKline {
@@ -515,6 +543,93 @@ impl LagArbStrategy {
             }
         }
         let _ = self.flush_paper_if_due_best_effort();
+
+        // Best-effort runtime telemetry: realized BTC vol sanity-check.
+        if self.cfg.coin.eq_ignore_ascii_case("BTC") {
+            self.telemetry_check_btc_realized_vol_24h().await;
+        }
+    }
+
+    async fn telemetry_check_btc_realized_vol_24h(&mut self) {
+        const EXPECTED_SIGMA_BPS_PER_SQRT_S: f64 = 0.581;
+        const WINDOW_S: u64 = 24 * 60 * 60;
+        const INTERVAL_S: f64 = 300.0; // 5m
+
+        let http = reqwest::Client::new();
+        let sym = crate::binance::coin_to_stream_symbol("BTC").to_uppercase();
+
+        let end_ms = now_ms();
+        let start_ms = end_ms.saturating_sub(WINDOW_S.saturating_mul(1000));
+
+        // 24h of 5m candles = 288. Add 1 so we can form ~288 returns.
+        let klines = match fetch_binance_klines_rest(&http, &sym, "5m", start_ms, 289).await {
+            Ok(v) => v,
+            Err(e) => {
+                self.push_event(format!("WARN telemetry: BTC realized vol fetch failed: {e}"));
+                self.status.recent_events = self.log_buffer.snapshot();
+                self.emit_status_udp();
+                return;
+            }
+        };
+
+        if klines.len() < 3 {
+            self.push_event(format!(
+                "WARN telemetry: BTC realized vol needs >=3 klines, got {}",
+                klines.len()
+            ));
+            self.status.recent_events = self.log_buffer.snapshot();
+            self.emit_status_udp();
+            return;
+        }
+
+        // Use close-to-close log returns; estimate per-second sigma from quadratic variation.
+        let mut sum_sq: f64 = 0.0;
+        let mut n_ret: u64 = 0;
+        let mut prev_close: Option<f64> = None;
+        for (_open, close) in klines {
+            if let Some(pc) = prev_close {
+                if close > 0.0 && pc > 0.0 {
+                    let r = (close / pc).ln();
+                    sum_sq += r * r;
+                    n_ret += 1;
+                }
+            }
+            prev_close = Some(close);
+        }
+
+        if n_ret < 2 || !(sum_sq.is_finite() && sum_sq >= 0.0) {
+            self.push_event("WARN telemetry: BTC realized vol could not be computed".to_string());
+            self.status.recent_events = self.log_buffer.snapshot();
+            self.emit_status_udp();
+            return;
+        }
+
+        let total_dt_s = INTERVAL_S * (n_ret as f64);
+        if !(total_dt_s > 0.0) {
+            return;
+        }
+        let sigma_per_sqrt_s = (sum_sq / total_dt_s).sqrt();
+        let sigma_bps_per_sqrt_s = 10_000.0 * sigma_per_sqrt_s;
+        let ratio = sigma_bps_per_sqrt_s / EXPECTED_SIGMA_BPS_PER_SQRT_S;
+
+        let msg = if ratio > 2.0 || ratio < 0.5 {
+            format!(
+                "ALERT telemetry: BTC realized vol 24h = {:.3} bps/√s (ratio {:.2}x vs {:.3})",
+                sigma_bps_per_sqrt_s, ratio, EXPECTED_SIGMA_BPS_PER_SQRT_S
+            )
+        } else {
+            format!(
+                "telemetry: BTC realized vol 24h = {:.3} bps/√s (ratio {:.2}x vs {:.3})",
+                sigma_bps_per_sqrt_s, ratio, EXPECTED_SIGMA_BPS_PER_SQRT_S
+            )
+        };
+
+        if ratio > 2.0 || ratio < 0.5 {
+            eprintln!("{msg}");
+        }
+        self.push_event(msg);
+        self.status.recent_events = self.log_buffer.snapshot();
+        self.emit_status_udp();
     }
 
     fn apply_resolution_summary(&mut self, summary: ResolutionSummary) {
@@ -530,6 +645,8 @@ impl LagArbStrategy {
             .stats
             .losing_trades
             .saturating_add(summary.resolved_loser_lots);
+        self.session_resolved_stake_pusd += summary.resolved_total_basis_pusd;
+        self.session_resolved_net_pnl_pusd += summary.resolved_expected_net_pnl_pusd;
     }
 
     async fn on_closed_kline(&mut self, k: ClosedKline) -> Result<(), StrategyError> {
@@ -568,7 +685,7 @@ impl LagArbStrategy {
                     provisional_side: format!("{:?}", resolved),
                     gamma_side: None,
                     resolved_via: ResolvedVia::ProvisionalKline,
-                    notes: "Immediate credit at Binance 15m candle close (provisional)."
+                    notes: "Immediate credit at Binance 5m candle close (provisional)."
                         .to_string(),
                 });
             }
@@ -688,8 +805,13 @@ impl LagArbStrategy {
             self.rebuild_best_ask_feed(&m);
         }
 
+        let mut vol_interval = tokio::time::interval(Duration::from_secs(60 * 60));
+
         loop {
             tokio::select! {
+                _ = vol_interval.tick(), if self.cfg.coin.eq_ignore_ascii_case("BTC") => {
+                    self.telemetry_check_btc_realized_vol_24h().await;
+                }
                 recv = self.spot_rx.recv() => {
                     if let Ok(snap) = recv {
                         self.on_spot(snap).await?;
@@ -814,7 +936,7 @@ impl LagArbStrategy {
         res
     }
 
-    async fn on_book(&mut self, snapshot: OrderbookSnapshot) -> Result<(), StrategyError> {
+    async fn on_book(&mut self, snapshot: Arc<OrderbookSnapshot>) -> Result<(), StrategyError> {
         let mid = snapshot.mid_price();
         if !(mid > 0.0 && mid < 1.0) {
             return Ok(());
@@ -878,7 +1000,13 @@ impl LagArbStrategy {
         };
         let now_s = chrono::Utc::now().timestamp();
         let tau_s_i64 = end_ts - now_s;
-        if tau_s_i64 < TAU_MIN_S {
+        // Skip ended/invalid windows.
+        if tau_s_i64 <= 0 {
+            return Ok(());
+        }
+        // "First 60 seconds no trades": when τ is still near the full window length,
+        // we are early in the window and should not trade yet.
+        if tau_s_i64 > TAU_MAX_S {
             return Ok(());
         }
         let decision_tick_id = self.decision_tick_counter;
@@ -926,7 +1054,7 @@ impl LagArbStrategy {
                 if self.last_logged_non_tradeable_slug.as_deref() != Some(market.slug.as_str()) {
                     self.push_event(format!(
                         "Gate: non-tradeable market slug {} (expected prefix {})",
-                        market.slug, BTC_15M_SLUG_PREFIX
+                        market.slug, BTC_5M_SLUG_PREFIX
                     ));
                     self.last_logged_non_tradeable_slug = Some(market.slug.clone());
                 }
@@ -1007,7 +1135,16 @@ impl LagArbStrategy {
             self.cfg.edge_floor
         ));
 
-        match self.execute_buy(decision_tick_id, eval.favored_side, &market, eval.best_ask).await {
+        match self
+            .execute_buy(
+                decision_tick_id,
+                eval.favored_side,
+                &market,
+                eval.best_ask,
+                eval.edge,
+            )
+            .await
+        {
             Ok(Some(_p)) => {}
             Ok(None) => {}
             Err(e) => self.push_event(format!("Buy failed: {e}")),
@@ -1044,6 +1181,7 @@ impl LagArbStrategy {
         side: Side,
         market: &MarketInfo,
         best_ask: f64,
+        signal_edge: f64,
     ) -> Result<Option<Position>, StrategyError> {
         let token_id = match side {
             Side::Up => market.up_token(),
@@ -1117,7 +1255,11 @@ impl LagArbStrategy {
                 || StrategyError::ExecutionFailed("could not compute required notional".to_string()),
             )?;
         let notional = required_notional;
-        if notional > MAX_NOTIONAL_PER_TRADE_PUSD + 1e-9 {
+        // Balance-aware per-fill cap: never allow one fill to exceed 10% of free balance,
+        // and always clamp to a sane hard range.
+        let free_balance = self.inv.free_balance();
+        let abs_cap = (free_balance * 0.10).clamp(7.0, MAX_NOTIONAL_PER_TRADE_PUSD);
+        if notional > abs_cap + 1e-9 {
             self.log_phase5_order_best_effort(Phase5OrderRow {
                 timestamp_ms: now_ms(),
                 decision_tick_id,
@@ -1134,7 +1276,10 @@ impl LagArbStrategy {
                 latency_submit_to_ack_ms: None,
                 response_status: "skipped".to_string(),
                 error_class: ErrorClass::Rejected,
-                error: Some("MIN_SIZE_NOTIONAL_ABOVE_CAP".to_string()),
+                error: Some(format!(
+                    "MIN_SIZE_NOTIONAL_ABOVE_CAP (need={:.4} cap={:.4} free={:.4})",
+                    notional, abs_cap, free_balance
+                )),
             });
             return Ok(None);
         }
@@ -1310,6 +1455,10 @@ impl LagArbStrategy {
             };
 
             self.stats.record_open();
+            if signal_edge.is_finite() {
+                self.session_edge_capture_sum += signal_edge;
+                self.session_edge_capture_n += 1;
+            }
             self.state = BotState::ActiveMarket {
                 slug: market.slug.clone(),
             };
@@ -1418,6 +1567,10 @@ impl LagArbStrategy {
 
         match order_id {
             Ok(order_id) => {
+                if signal_edge.is_finite() {
+                    self.session_edge_capture_sum += signal_edge;
+                    self.session_edge_capture_n += 1;
+                }
                 self.inv.release(notional);
                 self.mark_paper_dirty();
                 self.push_event(format!("Live order placed: order_id={order_id}"));
@@ -1564,7 +1717,7 @@ impl LagArbStrategy {
         snap.drift_ok =
             d.is_finite() && d != 0.0 && abs_d >= DRIFT_MIN_BPS && abs_d <= DRIFT_MAX_BPS;
         let tau_s_i64 = snap.time_left_s.unwrap_or(-1);
-        snap.time_ok = tau_s_i64 >= TAU_MIN_S;
+        snap.time_ok = (tau_s_i64 > 0) && (tau_s_i64 <= TAU_MAX_S);
 
         // Display-side favored-side selection: drift sign picks side; fall back to Up
         // when drift is unknown/zero so the TUI shows something sensible.
@@ -1579,6 +1732,20 @@ impl LagArbStrategy {
         };
         snap.price_ok = favored_ask.map(|p| p <= PRICE_CEILING).unwrap_or(false);
         snap.data_ok = spot.is_some() && favored_ask.is_some();
+
+        snap.ev_per_usd_staked = match (snap.fair_edge, favored_ask) {
+            (Some(edge), Some(a)) if a > 1e-12 && edge.is_finite() => Some(edge / a),
+            _ => None,
+        };
+        snap.realized_ev_per_usd_session =
+            if self.session_resolved_stake_pusd > 1e-9 && self.session_resolved_net_pnl_pusd.is_finite()
+            {
+                let r =
+                    self.session_resolved_net_pnl_pusd / self.session_resolved_stake_pusd;
+                r.is_finite().then_some(r)
+            } else {
+                None
+            };
 
         // Execution counters + inventory (kill-switch visible quantities).
         let slug_for_counts = snap
@@ -1611,6 +1778,14 @@ impl LagArbStrategy {
         );
         snap.trades_opened_session = self.stats.trades_opened;
         snap.trades_closed_session = self.stats.trades_closed;
+        snap.lots_won_session = self.stats.winning_trades;
+        snap.lots_lost_session = self.stats.losing_trades;
+        snap.avg_edge_at_fills = if self.session_edge_capture_n > 0 {
+            Some(self.session_edge_capture_sum / f64::from(self.session_edge_capture_n))
+        } else {
+            None
+        };
+        snap.edge_capture_fill_count = self.session_edge_capture_n;
 
         snap.binance_candle_open = spot.map(|s| s.candle_open_price);
         snap.binance_kline_start_ms = spot.map(|s| s.kline_start_ms);
@@ -1744,7 +1919,7 @@ impl LagArbStrategy {
         let d = spot.drift_bps;
         let abs_d = d.abs();
         let drift_ok = d.is_finite() && d != 0.0 && abs_d >= DRIFT_MIN_BPS && abs_d <= DRIFT_MAX_BPS;
-        let time_ok = tau_s_i64 >= TAU_MIN_S;
+        let time_ok = (tau_s_i64 > 0) && (tau_s_i64 <= TAU_MAX_S);
 
         // Favored side for display gates: prefer eval result when available; otherwise
         // infer from drift sign so cap-blocked / pre-eval rows still log the right side.
@@ -1858,7 +2033,7 @@ fn pace_slope_from_env() -> f64 {
         .ok()
         .and_then(|s| s.parse::<f64>().ok())
         .filter(|v| v.is_finite() && *v >= 0.0)
-        .unwrap_or(0.06)
+        .unwrap_or(5.0)
 }
 
 fn pace_r_normal_from_env() -> f64 {
@@ -1874,12 +2049,12 @@ fn pace_r_boost_from_env() -> f64 {
         .ok()
         .and_then(|s| s.parse::<f64>().ok())
         .filter(|v| v.is_finite() && *v >= 1.0)
-        .unwrap_or(1.20)
+        .unwrap_or(1.05)
 }
 
-/// Seconds since tradable window start, clamped to `[0, TRADABLE_SPAN_SEC]`.
+/// Seconds since tradable window start (after `TRADABLE_HEAD_SEC`), clamped to `[0, TRADABLE_SPAN_SEC]`.
 fn elapsed_tradable_s(tau_s: i64) -> f64 {
-    let raw = WINDOW_SEC as f64 - tau_s as f64;
+    let raw = (WINDOW_SEC as f64 - tau_s as f64) - (TRADABLE_HEAD_SEC as f64);
     raw.clamp(0.0, TRADABLE_SPAN_SEC)
 }
 
@@ -1919,10 +2094,19 @@ fn required_edge(tau_s: i64, g: EdgeGateParams) -> f64 {
         1.0
     };
     let pace_gap = cap_used - progress;
-    let ahead = ahead_count(elapsed, g.buy_count, g.max_buys);
+    let ahead_raw = ahead_count(elapsed, g.buy_count, g.max_buys);
+    let ahead = ahead_raw.min(5);
     let r_eff = g.pace_r_normal * g.pace_r_boost.powi(ahead as i32);
-    let exp_add = g.edge_floor * (r_eff.powi(g.buy_count as i32) - 1.0);
-    g.edge_floor + g.pace_slope * pace_gap.max(0.0) + exp_add
+
+    // Exponential friction term, hard-capped so it can't silently "turn off" the bot.
+    let exp_add_raw = g.edge_floor * (r_eff.powi(g.buy_count as i32) - 1.0);
+    let exp_add = exp_add_raw.min(g.edge_floor * 4.0);
+
+    // Pace term expressed as a multiple of edge_floor so it's naturally tunable.
+    // `pace_slope` is dimensionless here (e.g. 5.0 => add up to 5×edge_floor when far ahead).
+    let pace_add = g.edge_floor * g.pace_slope * pace_gap.max(0.0);
+
+    g.edge_floor + pace_add + exp_add
 }
 
 /// Deterministic, synchronous Phase 4 driver for offline integration tests.
@@ -2159,7 +2343,7 @@ fn eval_signal(
     _now_ms: u64,
     edge_gate: EdgeGateParams,
 ) -> Result<SignalEval, GateFail> {
-    if !market_slug.starts_with(BTC_15M_SLUG_PREFIX) {
+    if !market_slug.starts_with(BTC_5M_SLUG_PREFIX) {
         return Err(GateFail::NonTradeableSlug);
     }
 
@@ -2173,7 +2357,7 @@ fn eval_signal(
         }
     }
 
-    if tau_s_i64 < TAU_MIN_S {
+    if !(tau_s_i64 > 0 && tau_s_i64 <= TAU_MAX_S) {
         return Err(GateFail::TauOutOfRange);
     }
     let tau_s = tau_s_i64 as f64;
@@ -2201,8 +2385,8 @@ fn eval_signal(
     }
 
     let fair = match favored_side {
-        Side::Up => fair_price_up(d, tau_s, BTC_15M_PARAMS),
-        Side::Down => fair_price_down(d, tau_s, BTC_15M_PARAMS),
+        Side::Up => fair_price_up(d, tau_s, BTC_5M_PARAMS),
+        Side::Down => fair_price_down(d, tau_s, BTC_5M_PARAMS),
     }
     .ok_or(GateFail::FairNone)?;
 
@@ -2265,7 +2449,7 @@ mod gating_tests {
         let s = spot(3.0, 1_700_000_000_000, now);
         let a_up = ask(UpDownSide::Up, 0.5, now);
         let err = eval_signal(
-            "eth-updown-15m-1700000000",
+            "eth-updown-5m-1700000000",
             Some(1_700_000_000),
             &s,
             Some(&a_up),
@@ -2283,15 +2467,15 @@ mod gating_tests {
         let now: u64 = 1_000_000;
         let old = now.saturating_sub(60_000);
         let s = spot(3.0, 1_700_000_000_000, old);
-        let a_up = ask(UpDownSide::Up, 0.50, old);
-        let a_down = ask(UpDownSide::Down, 0.50, old);
+        let a_up = ask(UpDownSide::Up, 0.49, old);
+        let a_down = ask(UpDownSide::Down, 0.49, old);
         let eval = eval_signal(
-            "btc-updown-15m-1700000000",
+            "btc-updown-5m-1700000000",
             Some(1_700_000_000),
             &s,
             Some(&a_up),
             Some(&a_down),
-            300,
+            TAU_MAX_S,
             now,
             gates_off(),
         )
@@ -2306,12 +2490,12 @@ mod gating_tests {
         let a_up = ask(UpDownSide::Up, 0.5, now);
         assert_eq!(
             eval_signal(
-                "btc-updown-15m-1700000000",
+                "btc-updown-5m-1700000000",
                 Some(1_700_000_000),
                 &s,
                 Some(&a_up),
                 None,
-                300,
+                TAU_MAX_S,
                 now,
                 gates_off(),
             )
@@ -2325,21 +2509,21 @@ mod gating_tests {
         // Positive drift => favored side Up; uses Up ask for edge.
         let now = 1_000_000;
         let s = spot(3.0, 1_700_000_000_000, now);
-        let a_up = ask(UpDownSide::Up, 0.50, now);
-        let a_down = ask(UpDownSide::Down, 0.50, now);
+        let a_up = ask(UpDownSide::Up, 0.49, now);
+        let a_down = ask(UpDownSide::Down, 0.49, now);
         let eval = eval_signal(
-            "btc-updown-15m-1700000000",
+            "btc-updown-5m-1700000000",
             Some(1_700_000_000),
             &s,
             Some(&a_up),
             Some(&a_down),
-            300,
+            TAU_MAX_S,
             now,
             gates_off(),
         )
         .expect("positive drift should evaluate");
         assert_eq!(eval.favored_side, Side::Up);
-        assert!((eval.best_ask - 0.50).abs() < 1e-12);
+        assert!((eval.best_ask - 0.49).abs() < 1e-12);
     }
 
     #[test]
@@ -2347,21 +2531,21 @@ mod gating_tests {
         // Negative drift => favored side Down; uses Down ask and `fair_price_down(d)`.
         let now = 1_000_000;
         let s = spot(-3.0, 1_700_000_000_000, now);
-        let a_up = ask(UpDownSide::Up, 0.50, now);
-        let a_down = ask(UpDownSide::Down, 0.50, now);
+        let a_up = ask(UpDownSide::Up, 0.49, now);
+        let a_down = ask(UpDownSide::Down, 0.49, now);
         let eval = eval_signal(
-            "btc-updown-15m-1700000000",
+            "btc-updown-5m-1700000000",
             Some(1_700_000_000),
             &s,
             Some(&a_up),
             Some(&a_down),
-            300,
+            TAU_MAX_S,
             now,
             gates_off(),
         )
         .expect("negative drift should evaluate Down side");
         assert_eq!(eval.favored_side, Side::Down);
-        assert!((eval.best_ask - 0.50).abs() < 1e-12);
+        assert!((eval.best_ask - 0.49).abs() < 1e-12);
         // Mirror identity: fair_down(d) == 1 - fair_up(d) for the same d.
         assert!(eval.fair_price > 0.5);
     }
@@ -2375,12 +2559,12 @@ mod gating_tests {
         let a_down = ask(UpDownSide::Down, 0.5, now);
         // Drift==0 is rejected explicitly.
         let err = eval_signal(
-            "btc-updown-15m-1700000000",
+            "btc-updown-5m-1700000000",
             Some(1_700_000_000),
             &s,
             Some(&a_up),
             Some(&a_down),
-            300,
+            TAU_MAX_S,
             now,
             gates_off(),
         )
@@ -2397,12 +2581,12 @@ mod gating_tests {
         let up_high = ask(UpDownSide::Up, 0.995, now);
         let down_ok = ask(UpDownSide::Down, 0.40, now);
         let err = eval_signal(
-            "btc-updown-15m-1700000000",
+            "btc-updown-5m-1700000000",
             Some(1_700_000_000),
             &s_pos,
             Some(&up_high),
             Some(&down_ok),
-            300,
+            TAU_MAX_S,
             now,
             gates_off(),
         )
@@ -2414,12 +2598,12 @@ mod gating_tests {
         let down_high = ask(UpDownSide::Down, 0.995, now);
         let up_ok = ask(UpDownSide::Up, 0.40, now);
         let err = eval_signal(
-            "btc-updown-15m-1700000000",
+            "btc-updown-5m-1700000000",
             Some(1_700_000_000),
             &s_neg,
             Some(&up_ok),
             Some(&down_high),
-            300,
+            TAU_MAX_S,
             now,
             gates_off(),
         )
@@ -2428,12 +2612,12 @@ mod gating_tests {
 
         // Negative drift, Down ask passes while Up ask is over-ceiling => evaluation succeeds on Down.
         let eval = eval_signal(
-            "btc-updown-15m-1700000000",
+            "btc-updown-5m-1700000000",
             Some(1_700_000_000),
             &s_neg,
             Some(&up_high),
             Some(&down_ok),
-            300,
+            TAU_MAX_S,
             now,
             gates_off(),
         )
@@ -2446,15 +2630,15 @@ mod gating_tests {
     fn eval_negative_drift_ok_with_old_down_ask_timestamp() {
         let now = 1_000_000;
         let s = spot(-3.0, 1_700_000_000_000, now);
-        let a_up_fresh = ask(UpDownSide::Up, 0.50, now);
-        let a_down_old = ask(UpDownSide::Down, 0.50, now.saturating_sub(60_000u64));
+        let a_up_fresh = ask(UpDownSide::Up, 0.49, now);
+        let a_down_old = ask(UpDownSide::Down, 0.49, now.saturating_sub(60_000u64));
         let eval = eval_signal(
-            "btc-updown-15m-1700000000",
+            "btc-updown-5m-1700000000",
             Some(1_700_000_000),
             &s,
             Some(&a_up_fresh),
             Some(&a_down_old),
-            300,
+            TAU_MAX_S,
             now,
             gates_off(),
         )
@@ -2467,14 +2651,14 @@ mod gating_tests {
         // Down is favored; if Down ask is absent, expect AskMissing even with Up present.
         let now = 1_000_000;
         let s = spot(-3.0, 1_700_000_000_000, now);
-        let a_up = ask(UpDownSide::Up, 0.50, now);
+        let a_up = ask(UpDownSide::Up, 0.49, now);
         let err = eval_signal(
-            "btc-updown-15m-1700000000",
+            "btc-updown-5m-1700000000",
             Some(1_700_000_000),
             &s,
             Some(&a_up),
             None,
-            300,
+            TAU_MAX_S,
             now,
             gates_off(),
         )
@@ -2489,12 +2673,12 @@ mod gating_tests {
         let a_up = ask(UpDownSide::Up, 0.5, now);
         assert_eq!(
             eval_signal(
-                "btc-updown-15m-1700000000",
+                "btc-updown-5m-1700000000",
                 Some(1_700_000_000),
                 &s,
                 Some(&a_up),
                 None,
-                119,
+                TAU_MAX_S + 1,
                 now,
                 gates_off(),
             )
@@ -2504,13 +2688,12 @@ mod gating_tests {
     }
 
     #[test]
-    fn gate_tau_well_above_old_max_still_ok() {
-        // No upper tau cap: early-window (e.g. 13+ min left) may trade.
+    fn gate_tau_well_above_window_is_out_of_range() {
         let now = 1_000_000;
         let s = spot(3.0, 1_700_000_000_000, now);
-        let a_up = ask(UpDownSide::Up, 0.5, now);
-        let eval = eval_signal(
-            "btc-updown-15m-1700000000",
+        let a_up = ask(UpDownSide::Up, 0.49, now);
+        let err = eval_signal(
+            "btc-updown-5m-1700000000",
             Some(1_700_000_000),
             &s,
             Some(&a_up),
@@ -2519,8 +2702,8 @@ mod gating_tests {
             now,
             gates_off(),
         )
-        .expect("tau>600 should not fail TauOutOfRange");
-        assert_eq!(eval.favored_side, Side::Up);
+        .unwrap_err();
+        assert_eq!(err, GateFail::TauOutOfRange);
     }
 
     #[test]
@@ -2529,12 +2712,12 @@ mod gating_tests {
         let s = spot(3.0, 1_700_000_001_000, now);
         let a_up = ask(UpDownSide::Up, 0.5, now);
         let err = eval_signal(
-            "btc-updown-15m-1700000000",
+            "btc-updown-5m-1700000000",
             Some(1_700_000_000),
             &s,
             Some(&a_up),
             None,
-            300,
+            TAU_MAX_S,
             now,
             gates_off(),
         )
@@ -2551,22 +2734,23 @@ mod gating_tests {
     #[test]
     fn pace_ahead_of_window_requires_higher_edge() {
         let now = 1_000_000;
-        let s = spot(3.0, 1_700_000_000_000, now);
-        let tau = 800_i64;
-        let fair = fair_price_up(3.0, tau as f64, BTC_15M_PARAMS).expect("fair");
+        // Keep fair near 0.50 so (fair - 0.02) stays under the ask ceiling.
+        let s = spot(0.1, 1_700_000_000_000, now);
+        let tau = 210_i64;
+        let fair = fair_price_up(0.1, tau as f64, BTC_5M_PARAMS).expect("fair");
         let ask_px = fair - 0.02;
         let a_up = ask(UpDownSide::Up, ask_px, now);
-        let a_down = ask(UpDownSide::Down, 0.5, now);
+        let a_down = ask(UpDownSide::Down, 0.49, now);
         let ahead = EdgeGateParams {
             edge_floor: 0.01,
-            pace_slope: 0.06,
+            pace_slope: 5.0,
             pace_r_normal: 1.0,
             pace_r_boost: 1.0,
             buy_count: 6,
             max_buys: 7,
         };
         let err = eval_signal(
-            "btc-updown-15m-1700000000",
+            "btc-updown-5m-1700000000",
             Some(1_700_000_000),
             &s,
             Some(&a_up),
@@ -2580,14 +2764,14 @@ mod gating_tests {
 
         let on_pace = EdgeGateParams {
             edge_floor: 0.01,
-            pace_slope: 0.06,
+            pace_slope: 5.0,
             pace_r_normal: 1.0,
             pace_r_boost: 1.0,
             buy_count: 0,
             max_buys: 7,
         };
         let ev = eval_signal(
-            "btc-updown-15m-1700000000",
+            "btc-updown-5m-1700000000",
             Some(1_700_000_000),
             &s,
             Some(&a_up),
@@ -2602,19 +2786,20 @@ mod gating_tests {
 
     #[test]
     fn dynamic_r_boost_resets_when_slot_advances() {
-        // cap=10 -> slot=78s; with buy_count=1 this is evaluating trade #2.
+        // cap=10 -> tradable span=240s -> slot=24s; with buy_count=1 this is evaluating trade #2.
         let g = EdgeGateParams {
             edge_floor: 0.01,
             pace_slope: 0.0,
             pace_r_normal: 1.10,
-            pace_r_boost: 1.20,
+            pace_r_boost: 1.05,
             buy_count: 1,
             max_buys: 10,
         };
-        // tau=850 => elapsed=50s (first slot), trade #2 is ahead by 1.
-        let req_first_slot = required_edge(850, g);
-        // tau=820 => elapsed=80s (second slot), trade #2 becomes on-schedule.
-        let req_second_slot = required_edge(820, g);
+        // After the 60s head block, elapsed_tradable is (WINDOW - tau - 60).
+        // tau=230 => elapsed_tradable=10s (first slot), trade #2 is ahead (allowed=1).
+        let req_first_slot = required_edge(230, g);
+        // tau=210 => elapsed_tradable=30s (second slot), trade #2 becomes on-schedule (allowed advances).
+        let req_second_slot = required_edge(210, g);
         assert!(
             req_first_slot > req_second_slot,
             "expected within-slot pressure to relax after slot advance: first={req_first_slot} second={req_second_slot}"
@@ -2627,14 +2812,16 @@ mod phase4_tests {
     use super::*;
 
     #[test]
-    fn phase4_max_buys_accounts_for_first_buy() {
+    fn phase4_max_buys_is_sqrt_scaled_and_clamped() {
         // safety_factor=4.0 implies budget=available/4.
-        // available=100 => budget=25 => 1 + floor((25-4)/2.5) = 9
-        assert_eq!(max_buys_per_market(100.0, 4.0), 9);
-        // available=200 => budget=50 => 1 + floor((50-4)/2.5) = 19
-        assert_eq!(max_buys_per_market(200.0, 4.0), 19);
-        // available too low to cover the first buy budget.
+        // available=100 => budget=25 => 1+sqrt(25)=6
+        assert_eq!(max_buys_per_market(100.0, 4.0), 6);
+        // available=200 => budget=50 => 1+sqrt(50)=8.07.. => 8
+        assert_eq!(max_buys_per_market(200.0, 4.0), 8);
+        // Too-small budget (can't cover first buy) disables trading for the market.
         assert_eq!(max_buys_per_market(10.0, 4.0), 0);
+        // Large budget clamps to the hard ceiling.
+        assert_eq!(max_buys_per_market(1_000_000.0, 1.0), 60);
     }
 
     #[test]
@@ -2660,14 +2847,12 @@ mod phase4_tests {
     }
 
     /// Defensive: `max_buys_per_market` must return 0 only when the budget genuinely
-    /// can't cover the first $4 buy. Anything above that should produce a positive cap.
+    /// can't support any trading (non-finite / non-positive inputs).
     #[test]
-    fn cap_is_zero_only_when_budget_below_first_buy() {
-        // $10 / safety_factor=4 = $2.5 budget, below $4 first-buy => 0.
-        assert_eq!(max_buys_per_market(10.0, 4.0), 0);
-        // $20 / 4 = $5 budget covers exactly the first buy => 1.
-        assert_eq!(max_buys_per_market(20.0, 4.0), 1);
-        // Healthy paper balance => positive cap.
-        assert!(max_buys_per_market(100.0, 4.0) > 0);
+    fn cap_is_zero_only_for_invalid_or_zero_budget() {
+        assert_eq!(max_buys_per_market(f64::NAN, 4.0), 0);
+        assert_eq!(max_buys_per_market(100.0, f64::NAN), 0);
+        assert_eq!(max_buys_per_market(100.0, 0.0), 0);
+        assert_eq!(max_buys_per_market(0.0, 4.0), 0);
     }
 }

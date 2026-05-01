@@ -1,5 +1,5 @@
 use std::collections::VecDeque;
-use std::io::{self, Stdout};
+use std::io::{self, IsTerminal, Stdout};
 use std::time::Duration;
 
 use anyhow::Result;
@@ -89,6 +89,14 @@ fn should_exit_from_event(ev: &Event) -> bool {
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    if !(io::stdin().is_terminal() && io::stdout().is_terminal()) {
+        anyhow::bail!(
+            "TUI requires an interactive TTY (stdin/stdout).\n\
+If you started this from a detached `tmux` session (e.g. `tmux new-session -d ...`), the TUI cannot render.\n\
+Run it in an attached terminal/pane, e.g. `tmux attach -t <name>` then run `./target/release/tui`."
+        );
+    }
+
     let (snap_tx, snap_rx) = watch::channel(StatusSnapshot::default());
     spawn_udp_receiver_task(snap_tx);
 
@@ -116,9 +124,22 @@ async fn main() -> Result<()> {
                     drift_hist.push_back(d);
                 }
 
+                let pnl_line: Vec<(f64, f64)> = pnl_hist
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &v)| (i as f64, v))
+                    .collect();
+                let drift_line: Vec<(f64, f64)> = drift_hist
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &v)| (i as f64, v))
+                    .collect();
+
                 let history = UiHistory {
                     pnl: HistorySeries::from_f64(&pnl_hist),
                     drift_bps: HistorySeries::from_f64(&drift_hist),
+                    pnl_line,
+                    drift_line,
                 };
 
                 tui.terminal.draw(|f| {

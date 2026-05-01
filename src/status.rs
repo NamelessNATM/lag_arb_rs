@@ -47,6 +47,10 @@ pub struct StatusSnapshot {
     // Signal outputs.
     pub fair_price: Option<f64>,
     pub fair_edge: Option<f64>,
+    /// Approximate expected profit per \$1 of premium at the favored ask: `(fair - ask) / ask`.
+    pub ev_per_usd_staked: Option<f64>,
+    /// Session realized economics on settled premium: sum(net PnL from resolutions) / sum(basis resolved).
+    pub realized_ev_per_usd_session: Option<f64>,
     pub edge_floor: f64,
 
     // Gates (hard lock).
@@ -71,6 +75,14 @@ pub struct StatusSnapshot {
     pub pnl_session_pusd: Option<f64>,
     pub trades_opened_session: u32,
     pub trades_closed_session: u32,
+    /// Resolved lots that won (paid $1/share) this session.
+    pub lots_won_session: u32,
+    /// Resolved lots that lost (worth $0) this session.
+    pub lots_lost_session: u32,
+    /// Mean model edge `(fair - ask)` at each **filled** buy this session.
+    pub avg_edge_at_fills: Option<f64>,
+    /// Fills included in `avg_edge_at_fills`.
+    pub edge_capture_fill_count: u32,
 
     // Inventory / kill-switch state.
     pub free_balance_pusd: f64,
@@ -106,6 +118,8 @@ impl Default for StatusSnapshot {
             down_ask: None,
             fair_price: None,
             fair_edge: None,
+            ev_per_usd_staked: None,
+            realized_ev_per_usd_session: None,
             edge_floor: 0.0,
             drift_ok: false,
             time_ok: false,
@@ -121,6 +135,10 @@ impl Default for StatusSnapshot {
             pnl_session_pusd: None,
             trades_opened_session: 0,
             trades_closed_session: 0,
+            lots_won_session: 0,
+            lots_lost_session: 0,
+            avg_edge_at_fills: None,
+            edge_capture_fill_count: 0,
             free_balance_pusd: 0.0,
             locked_balance_pusd: 0.0,
             pending_redemption_pusd: 0.0,

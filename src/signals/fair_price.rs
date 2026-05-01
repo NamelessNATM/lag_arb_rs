@@ -8,7 +8,7 @@ pub struct FairPriceParams {
     pub mu_bps_per_s: f64,
 }
 
-/// Fair probability that the market resolves Up for a 15m Up/Down window.
+/// Fair probability that the market resolves Up for a 5m Up/Down window.
 ///
 /// Model:
 /// \(P(Up|d,τ)=Φ((d+μτ)/(σ√τ))\) where `d` is drift in bps and `τ` is seconds remaining.
@@ -59,15 +59,15 @@ mod tests {
     use super::*;
 
     // Reference values computed from the Python calibration (scipy.stats.norm.cdf)
-    // with sigma = 0.373367 bps/sqrt(s), mu = -0.000153 bps/s.
-    // See genesis_analysis/fair_price_params_15m.parquet.
+    // with sigma = 0.581 bps/sqrt(s), mu = 0.0 bps/s.
+    // WMAE ~= 0.04741 on the 5m calibration set.
     const TOL: f64 = 1e-9;
 
     #[test]
     fn tau_le_zero_is_none() {
         let p = FairPriceParams {
-            sigma_bps_per_sqrt_s: 0.373367,
-            mu_bps_per_s: -0.000153,
+            sigma_bps_per_sqrt_s: 0.581,
+            mu_bps_per_s: 0.0,
         };
         assert!(p_up(0.0, 0.0, p).is_none());
         assert!(p_up(0.0, -1.0, p).is_none());
@@ -76,34 +76,33 @@ mod tests {
     #[test]
     fn matches_python_reference() {
         let p = FairPriceParams {
-            sigma_bps_per_sqrt_s: 0.373367,
-            mu_bps_per_s: -0.000153,
+            sigma_bps_per_sqrt_s: 0.581,
+            mu_bps_per_s: 0.0,
         };
-        assert!((p_up(3.0, 300.0, p).unwrap() - 0.6760935573).abs() < TOL);
-        assert!((p_up(0.0, 300.0, p).unwrap() - 0.4971684610).abs() < TOL);
-        assert!((p_up(5.0, 300.0, p).unwrap() - 0.7781825457).abs() < TOL);
-        assert!((p_up(-3.0, 300.0, p).unwrap() - 0.3188210737).abs() < TOL);
-        assert!((p_up(10.0, 120.0, p).unwrap() - 0.9926661319).abs() < TOL);
-        assert!((p_up(1.0, 600.0, p).unwrap() - 0.5395518392).abs() < TOL);
+        assert!((p_up(3.0, 300.0, p).unwrap() - 0.6171924778).abs() < TOL);
+        assert!((p_up(0.0, 300.0, p).unwrap() - 0.5000000000).abs() < TOL);
+        assert!((p_up(5.0, 300.0, p).unwrap() - 0.6903557908).abs() < TOL);
+        assert!((p_up(-3.0, 300.0, p).unwrap() - 0.3828075222).abs() < TOL);
+        assert!((p_up(10.0, 120.0, p).unwrap() - 0.9419326452).abs() < TOL);
+        assert!((p_up(1.0, 600.0, p).unwrap() - 0.5280092220).abs() < TOL);
     }
 
     #[test]
     fn symmetry_in_drift() {
-        // With mu near 0, p_up(d) + p_up(-d) should be close to 1.0.
-        // Exact identity holds only when mu = 0; with mu = -0.000153 there's a small bias.
+        // With mu = 0, p_up(d) + p_up(-d) is exactly 1.0.
         let p = FairPriceParams {
-            sigma_bps_per_sqrt_s: 0.373367,
-            mu_bps_per_s: -0.000153,
+            sigma_bps_per_sqrt_s: 0.581,
+            mu_bps_per_s: 0.0,
         };
         let s = p_up(5.0, 300.0, p).unwrap() + p_up(-5.0, 300.0, p).unwrap();
-        assert!((s - 0.9958000241).abs() < 1e-9);
+        assert!((s - 1.0).abs() < 1e-9);
     }
 
     #[test]
     fn monotone_in_drift() {
         let p = FairPriceParams {
-            sigma_bps_per_sqrt_s: 0.373367,
-            mu_bps_per_s: -0.000153,
+            sigma_bps_per_sqrt_s: 0.581,
+            mu_bps_per_s: 0.0,
         };
         let tau = 300.0;
         let a = p_up(1.0, tau, p).unwrap();
