@@ -15,6 +15,7 @@ use tokio::task::JoinHandle;
 use serde::{Deserialize, Serialize};
 
 use crate::config::Config;
+use crate::pusd_balance::fetch_pusd_balance;
 use crate::execution::{execute_intent, LiveExecMode, OrderIntent};
 use crate::feeds::binance_spot::{
     fetch_binance_kline_rest, fetch_binance_klines_rest, ClosedKline, SpotPriceSnapshot,
@@ -324,7 +325,7 @@ fn save_phase4_state(s: &PersistedPhase4State) {
 }
 
 impl LagArbStrategy {
-    pub fn new(
+    pub async fn new(
         config: Config,
         market_manager: std::sync::Arc<MarketManager>,
         clob: ClobClient,
@@ -359,7 +360,30 @@ impl LagArbStrategy {
                 None => InventoryTracker::new_with_free_balance(100.0),
             }
         } else {
-            InventoryTracker::new_with_free_balance(100.0)
+            let rpc_url = std::env::var("POLY_RPC_URL").map_err(|_| {
+                StrategyError::Config(
+                    "POLY_RPC_URL must be set in live mode (Polygon JSON-RPC URL for pUSD balance)"
+                        .to_string(),
+                )
+            })?;
+            let rpc_url = rpc_url.trim();
+            if rpc_url.is_empty() {
+                return Err(StrategyError::Config(
+                    "POLY_RPC_URL must be set in live mode (Polygon JSON-RPC URL for pUSD balance)"
+                        .to_string(),
+                ));
+            }
+            let bal = fetch_pusd_balance(rpc_url, config.safe_address.as_str())
+                .await
+                .map_err(|e| {
+                    StrategyError::Config(format!("pUSD on-chain balance fetch failed: {e:#}"))
+                })?;
+            if !bal.is_finite() || bal <= 0.0 {
+                return Err(StrategyError::Config(format!(
+                    "pUSD on-chain balance invalid (must be finite and > 0): {bal}"
+                )));
+            }
+            InventoryTracker::new_with_free_balance(bal)
         };
 
         let session_start_kill_check_pusd = inv.available_for_kill_check();

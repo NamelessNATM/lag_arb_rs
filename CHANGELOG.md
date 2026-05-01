@@ -12,6 +12,14 @@
 - **Why:** Keeps the bot focused on trading; redeemer orchestration stays in the launcher that already owns process lifecycle. The bot’s hot path avoids extra I/O there—only an async file append on win detection and a fast file read in `sync_status`, both off the latency-critical order path.
 - **Result:** Pending live validation on the next winning resolution. Expected TUI sequence: **`[BALANCE]`** pre-balance → **`[REDEEMER]`** Launching → **`[REDEEMER]`** `STATE_CONFIRMED` → **`[BALANCE+]`** post-balance with increased pUSD.
 
+### Seed live InventoryTracker from on-chain pUSD balance (2026-05-01)
+
+- **Type:** Robustness
+- **File(s):** `src/pusd_balance.rs` (new), `src/lib.rs`, `src/bin/check_pusd_balance.rs`, `src/strategy.rs`, `src/main.rs`, `src/bin/bot.rs`
+- **What changed:** Extracted the on-chain pUSD `balanceOf` fetch into a shared library function `fetch_pusd_balance` (`src/pusd_balance.rs`). Made `LagArbStrategy::new` async. In the live-mode branch, the bot now awaits one RPC call at startup and seeds `InventoryTracker` with the real wallet balance. If the call fails or returns a non-positive balance, the bot refuses to start. Paper branches unchanged at $100.
+- **Why:** The live-mode `InventoryTracker` was hardcoded to $100 regardless of actual wallet balance, making the kill switch and position sizing operate on a false bankroll. With $14.58 on-chain the bot thought it had 6x more runway than it actually had.
+- **Result:** Live startup automatically reads actual pUSD balance from Polygon via `POLY_RPC_URL`. No manual env var required. Zero impact on trading loop latency — fetch occurs once before the hot path begins.
+
 ### Remove dead warm_client block from plumbing_test (2026-05-01)
 
 - **Type:** Instrumentation

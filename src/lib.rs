@@ -1,4 +1,5 @@
 pub mod polymarket;
+pub mod pusd_balance;
 pub mod binance;
 pub mod strategy;
 pub mod sizing;

@@ -149,7 +149,9 @@ async fn main() -> Result<()> {
         live_clob,
         spot_rx,
         closed_kline_rx,
-    ) {
+    )
+    .await
+    {
         Ok(s) => s,
         Err(e) => {
             eprintln!("Failed to initialize strategy: {e}");
