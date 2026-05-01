@@ -6,6 +6,12 @@
 - **Motivation:** In live mode the bot accumulates winning CTF tokens but had no code path to convert them to pUSD; redemption runs out-of-process so a crash there cannot affect the trading loop.
 - **Verification:** End-to-end test on resolved BTC 5m market `condition_id=0xe08b657642a4f8185f69feb2504e8aa3bd732ab956ab97fe4850c390b52dc3c4` reached **`STATE_CONFIRMED`** in ~10s. CLOB HTTP RTT baseline: place=20ms, cancel=19ms.
 
+### Auto-redeemer wiring via launcher (file-queue IPC) (2026-05-01)
+
+- **What changed:** The launcher owns the full redeemer orchestration sequence. On a live winning resolution, `strategy.rs` spawns a fire-and-forget task that appends `<condition_id>,false` to `state/redeem_queue.txt`. The launcher polls that file every 2s, runs `check_pusd_balance` → `redeemer --condition-id <id>` → `check_pusd_balance`, and writes each step as an event line to `state/launcher_inject.txt`. Strategy drains that file into `snap.recent_events` inside `sync_status` (after `log_buffer.snapshot()`, before `emit_status_udp`) so all steps appear in the TUI **RECENT EVENTS** panel. The launcher also verifies all four release binaries exist after build and ensures `state/` exists before the bot starts.
+- **Why:** Keeps the bot focused on trading; redeemer orchestration stays in the launcher that already owns process lifecycle. The bot’s hot path avoids extra I/O there—only an async file append on win detection and a fast file read in `sync_status`, both off the latency-critical order path.
+- **Result:** Pending live validation on the next winning resolution. Expected TUI sequence: **`[BALANCE]`** pre-balance → **`[REDEEMER]`** Launching → **`[REDEEMER]`** `STATE_CONFIRMED` → **`[BALANCE+]`** post-balance with increased pUSD.
+
 ### Strategy gating
 
 - **Edge floor (re-enabled)**: Restored enforced edge gating in `eval_signal`: BUYs now require `(fair - best_ask) >= edge_floor` (CLI `--edge-floor`, default `0.01`). Added explicit `GateFail::EdgeTooSmall` for traceability in logs/TUI.

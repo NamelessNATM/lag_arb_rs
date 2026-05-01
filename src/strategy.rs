@@ -7,6 +7,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use std::path::PathBuf;
+use std::io::Write;
 
 use thiserror::Error;
 use tokio::sync::broadcast;
@@ -677,6 +678,33 @@ impl LagArbStrategy {
                 .mark_market_resolved(&slug, resolved, &clock, REDEMPTION_DELAY)
                 .map_err(|e| StrategyError::ExecutionFailed(e.to_string()))?;
             self.apply_resolution_summary(summary);
+
+            if !self.cfg.paper && summary.resolved_winner_lots > 0 {
+                let gamma = self.market_manager.gamma_client();
+                let slug_owned = slug.clone();
+                tokio::spawn(async move {
+                    let market = match gamma.get_market_by_slug(&slug_owned).await {
+                        Ok(Some(m)) => m,
+                        _ => return,
+                    };
+                    let cid = market
+                        .get("conditionId")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    if cid.is_empty() {
+                        return;
+                    }
+                    let line = format!("{cid},false\n");
+                    if let Ok(mut f) = std::fs::OpenOptions::new()
+                        .append(true)
+                        .create(true)
+                        .open("state/redeem_queue.txt")
+                    {
+                        let _ = f.write_all(line.as_bytes());
+                    }
+                });
+            }
 
             if let Some(ref mut audit) = self.resolution_audit {
                 audit.log_row_best_effort(&ResolutionAuditRow {
@@ -1798,6 +1826,23 @@ impl LagArbStrategy {
         snap.available_for_kill_check_pusd = self.inv.available_for_kill_check();
 
         snap.recent_events = self.log_buffer.snapshot();
+
+        // Drain launcher-injected TUI events (file-based IPC; fast no-op if file absent).
+        if let Ok(contents) = std::fs::read_to_string("state/launcher_inject.txt") {
+            if !contents.is_empty() {
+                // Clear the file atomically before processing to avoid re-reading.
+                let _ = std::fs::write("state/launcher_inject.txt", b"");
+                for line in contents.lines() {
+                    if !line.is_empty() {
+                        snap.recent_events.push(line.to_string());
+                    }
+                }
+                // Cap to avoid unbounded growth.
+                while snap.recent_events.len() > 50 {
+                    snap.recent_events.remove(0);
+                }
+            }
+        }
 
         self.stats.total_pnl_pusd = self.inv.realized_pnl_pusd();
         self.emit_status_udp();

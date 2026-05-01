@@ -1,9 +1,11 @@
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, ExitStatus, Stdio};
+use std::process::{Child, ExitStatus, Stdio};
 use std::thread;
-use std::time::Duration;
 use std::{fs, io};
-use std::io::IsTerminal;
+use std::io::{IsTerminal, Write};
+
+use tokio::process::Command;
+use tokio::time::{sleep, Duration};
 
 const STARTUP_DELAY: Duration = Duration::from_secs(1);
 
@@ -18,7 +20,7 @@ fn ensure_logs_dir() -> io::Result<PathBuf> {
 }
 
 fn run_release_build() -> std::io::Result<ExitStatus> {
-    Command::new("cargo")
+    std::process::Command::new("cargo")
         .current_dir(repo_root())
         .args(["build", "--release"])
         .stdin(Stdio::inherit())
@@ -66,6 +68,114 @@ impl Drop for BotGuard {
     }
 }
 
+async fn redeem_watcher_loop() {
+    const POLL_INTERVAL: Duration = Duration::from_secs(2);
+    let queue_path = repo_root().join("state/redeem_queue.txt");
+    let inject_path = repo_root().join("state/launcher_inject.txt");
+
+    loop {
+        sleep(POLL_INTERVAL).await;
+
+        let contents = match fs::read_to_string(&queue_path) {
+            Ok(c) if !c.trim().is_empty() => c,
+            _ => continue,
+        };
+
+        let _ = fs::write(&queue_path, b"");
+
+        for line in contents.lines() {
+            let line = line.trim();
+            if line.is_empty() {
+                continue;
+            }
+
+            let mut parts = line.splitn(2, ',');
+            let condition_id = match parts.next() {
+                Some(id) if !id.is_empty() => id.to_string(),
+                _ => continue,
+            };
+            let neg_risk = parts.next().map(|s| s.trim() == "true").unwrap_or(false);
+
+            let _ = fs::create_dir_all(repo_root().join("state"));
+
+            inject_event(&inject_path, "[REDEEMER] Checking pUSD balance before redeem...");
+            let pre_balance = run_check_pusd_balance().await;
+            for bal_line in pre_balance.lines() {
+                if !bal_line.trim().is_empty() {
+                    inject_event(&inject_path, &format!("[BALANCE] {}", bal_line.trim()));
+                }
+            }
+
+            inject_event(
+                &inject_path,
+                &format!("[REDEEMER] Launching redeemer for condition_id={}", condition_id),
+            );
+            let mut args = vec!["--condition-id".to_string(), condition_id.clone()];
+            if neg_risk {
+                args.push("--neg-risk".to_string());
+            }
+            match Command::new(repo_root().join("target/release/redeemer"))
+                .current_dir(repo_root())
+                .args(&args)
+                .status()
+                .await
+            {
+                Ok(status) if status.success() => {
+                    inject_event(
+                        &inject_path,
+                        &format!("[REDEEMER] STATE_CONFIRMED for {}", condition_id),
+                    );
+                }
+                Ok(status) => {
+                    inject_event(
+                        &inject_path,
+                        &format!(
+                            "[REDEEMER] Non-zero exit {:?} for {}",
+                            status.code(),
+                            condition_id
+                        ),
+                    );
+                }
+                Err(e) => {
+                    inject_event(
+                        &inject_path,
+                        &format!("[REDEEMER] Failed to spawn redeemer: {}", e),
+                    );
+                }
+            }
+
+            inject_event(&inject_path, "[REDEEMER] Checking pUSD balance after redeem...");
+            let post_balance = run_check_pusd_balance().await;
+            for bal_line in post_balance.lines() {
+                if !bal_line.trim().is_empty() {
+                    inject_event(&inject_path, &format!("[BALANCE+] {}", bal_line.trim()));
+                }
+            }
+        }
+    }
+}
+
+async fn run_check_pusd_balance() -> String {
+    match Command::new(repo_root().join("target/release/check_pusd_balance"))
+        .current_dir(repo_root())
+        .output()
+        .await
+    {
+        Ok(out) => String::from_utf8_lossy(&out.stdout).to_string(),
+        Err(e) => format!("(check_pusd_balance error: {})", e),
+    }
+}
+
+fn inject_event(inject_path: &Path, msg: &str) {
+    if let Ok(mut f) = fs::OpenOptions::new()
+        .append(true)
+        .create(true)
+        .open(inject_path)
+    {
+        let _ = writeln!(f, "{}", msg);
+    }
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
 
@@ -83,6 +193,18 @@ fn main() {
             std::process::exit(1);
         }
     }
+
+    for bin in &["bot", "tui", "redeemer", "check_pusd_balance"] {
+        let p = repo_root().join("target/release").join(bin);
+        if !p.exists() {
+            eprintln!("[launcher] ERROR: required binary not found: {}", p.display());
+            std::process::exit(1);
+        }
+    }
+
+    let _ = fs::create_dir_all(repo_root().join("state"));
+
+    let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
 
     let bot_path = release_bin("bot");
     let tui_path = release_bin("tui");
@@ -111,7 +233,7 @@ fn main() {
             (Stdio::null(), Stdio::null())
         }
     };
-    let bot_child = match Command::new(&bot_path)
+    let bot_child = match std::process::Command::new(&bot_path)
         .current_dir(repo_root())
         .args(&args)
         .stdin(Stdio::null())
@@ -134,6 +256,10 @@ fn main() {
         println!("[Launcher] Bot started (pid={pid}). Output: {}", bot_log_path.display());
     }
 
+    rt.spawn(async move {
+        redeem_watcher_loop().await;
+    });
+
     thread::sleep(STARTUP_DELAY);
 
     let has_tty = io::stdin().is_terminal() && io::stdout().is_terminal();
@@ -149,7 +275,7 @@ fn main() {
     }
 
     println!("[Launcher] Starting TUI...");
-    let tui_status = Command::new(&tui_path)
+    let tui_status = std::process::Command::new(&tui_path)
         .current_dir(repo_root())
         .stdin(Stdio::inherit())
         .stdout(Stdio::inherit())
@@ -172,4 +298,3 @@ fn main() {
     bot.kill_and_wait();
     println!("[Launcher] Bot shut down.");
 }
-
