@@ -114,9 +114,12 @@ async fn redeem_watcher_loop() {
             if neg_risk {
                 args.push("--neg-risk".to_string());
             }
+            inject_event(&inject_path, &format!("[REDEEMER] Signing and submitting on-chain..."));
             match Command::new(repo_root().join("target/release/redeemer"))
                 .current_dir(repo_root())
                 .args(&args)
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
                 .status()
                 .await
             {

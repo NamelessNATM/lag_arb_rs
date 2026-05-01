@@ -221,6 +221,9 @@ pub struct LagArbStrategy {
     closed_kline_rx: broadcast::Receiver<ClosedKline>,
     /// Paper-only: tick/min-order constraints keyed by `market_slug` (cleared on resolve/switch).
     paper_book_meta_cache: HashMap<String, PaperBookMeta>,
+    /// Slug -> Gamma `conditionId`, populated on initial seed and every market rotation.
+    /// Used by `on_closed_kline` to enqueue redemptions synchronously without a Gamma fetch.
+    slug_condition_ids: HashMap<String, String>,
 
     last_mid_price_up: Option<f64>,
     last_mid_price_down: Option<f64>,
@@ -459,6 +462,7 @@ impl LagArbStrategy {
             market_change_rx,
             closed_kline_rx,
             paper_book_meta_cache: HashMap::new(),
+            slug_condition_ids: HashMap::new(),
             last_mid_price_up: None,
             last_mid_price_down: None,
             last_ask_up: None,
@@ -736,30 +740,33 @@ impl LagArbStrategy {
             self.apply_resolution_summary(summary);
 
             if !self.cfg.paper && summary.resolved_winner_lots > 0 {
-                let gamma = self.market_manager.gamma_client();
-                let slug_owned = slug.clone();
-                tokio::spawn(async move {
-                    let market = match gamma.get_market_by_slug(&slug_owned).await {
-                        Ok(Some(m)) => m,
-                        _ => return,
-                    };
-                    let cid = market
-                        .get("conditionId")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("")
-                        .to_string();
-                    if cid.is_empty() {
-                        return;
+                match self.slug_condition_ids.get(&slug) {
+                    Some(cid) => {
+                        let line = format!("{cid},false\n");
+                        match std::fs::OpenOptions::new()
+                            .append(true)
+                            .create(true)
+                            .open("state/redeem_queue.txt")
+                        {
+                            Ok(mut f) => {
+                                if let Err(e) = f.write_all(line.as_bytes()) {
+                                    self.push_event(format!("[REDEEMER] ERROR: queue write failed for {}: {}", slug, e));
+                                } else {
+                                    self.push_event(format!("[REDEEMER] Queued condition_id={} for slug={}", cid, slug));
+                                }
+                            }
+                            Err(e) => {
+                                self.push_event(format!("[REDEEMER] ERROR: could not open redeem_queue.txt: {}", e));
+                            }
+                        }
                     }
-                    let line = format!("{cid},false\n");
-                    if let Ok(mut f) = std::fs::OpenOptions::new()
-                        .append(true)
-                        .create(true)
-                        .open("state/redeem_queue.txt")
-                    {
-                        let _ = f.write_all(line.as_bytes());
+                    None => {
+                        self.push_event(format!(
+                            "[REDEEMER] WARN: no condition_id cached for slug={} — redeemer not triggered, redeem manually",
+                            slug
+                        ));
                     }
-                });
+                }
             }
 
             if let Some(ref mut audit) = self.resolution_audit {
@@ -905,6 +912,8 @@ impl LagArbStrategy {
             }
         }
 
+        self.cache_condition_id_for_current_market().await;
+
         let mut vol_interval = tokio::time::interval(Duration::from_secs(60 * 60));
         let mut redeemer_poll_interval = tokio::time::interval(Duration::from_secs(10));
 
@@ -974,6 +983,14 @@ impl LagArbStrategy {
         let _ = self.flush_paper_now_best_effort();
     }
 
+    async fn cache_condition_id_for_current_market(&mut self) {
+        if let Some(m) = self.market_manager.current_market().await {
+            if let Some(cid) = m.condition_id {
+                self.slug_condition_ids.insert(m.slug, cid);
+            }
+        }
+    }
+
     async fn current_market(&self) -> Result<MarketInfo, StrategyError> {
         match self.market_manager.current_market().await {
             Some(m) => Ok(m),
@@ -982,6 +999,8 @@ impl LagArbStrategy {
     }
 
     async fn on_market_change(&mut self, old_slug: &str, new_slug: &str) -> Result<(), StrategyError> {
+        self.cache_condition_id_for_current_market().await;
+
         self.push_event(format!("Market changed: {} -> {}", old_slug, new_slug));
 
         // Reset per-market state on change.
