@@ -1,3 +1,60 @@
+## [2026-05-02] — Data schema reference for offline analysis
+
+**Type:** Documentation
+**File(s):** `CHANGELOG.md`
+
+### CSV paths and schemas
+
+**Orders log**
+- Path: `state/logs/phase5/orders_YYYY-MM-DD.csv`
+- One row per order attempt (filled and rejected)
+- Key columns:
+  - `timestamp_ms` — wall-clock ms when the order was submitted
+  - `market_slug` — e.g. `btc-updown-5m-1777538400`; the trailing integer is the
+    Unix epoch of the 5-minute window boundary (seconds)
+  - `side` — `Up` or `Down`
+  - `response_status` — `paper` (filled) or `skipped` (rejected)
+  - `error_class` — `none` (filled) or `rejected` (skipped); filter on
+    `error_class == "none"` to keep only filled orders
+  - `notional_pusd` — collateral spent in pUSD
+  - `size_shares` — net shares received
+  - `submitted_price`, `expected_fill_price`, `actual_fill_price` — prices in [0,1]
+  - `slippage_bps`, `levels_consumed`, `latency_submit_to_ack_ms`
+
+**Resolution audit log**
+- Path: `state/logs/resolution_audit/resolution_YYYY-MM-DD.csv`
+- One or two rows per market (duplicate slugs are normal; keep `last` on dedup)
+- Key columns:
+  - `market_slug` — join key to orders
+  - `provisional_side` — `Up` or `Down`; use this as the resolved outcome.
+    `gamma_side` is always `NaN` in practice (only populated on gamma-confirmed
+    resolutions, which are rare); do not use `gamma_side` as the win/loss source
+  - `resolved_via` — resolution method, e.g. `provisional_kline`
+
+### Derived fields needed for pacing analysis
+
+```python
+# tau_s: seconds remaining when order fired
+slug_epoch_s = int(market_slug.replace("btc-updown-5m-", ""))
+tau_s        = (slug_epoch_s + 300) - (timestamp_ms / 1000)
+elapsed_s    = max(0, 240 - tau_s)          # how far into tradable window
+
+# buy_count: 0-indexed trade number within each market
+orders.sort_values(["market_slug", "timestamp_ms"])
+buy_count = orders.groupby("market_slug").cumcount()
+
+# win / pnl
+won = (side.lower() == provisional_side.lower())
+pnl = (size_shares - notional_pusd) if won else -notional_pusd
+```
+
+### Sample sizes (reference baseline, 2026-04-30 + 2026-05-01)
+- Total order rows: 3,627 (2,591 filled, 1,036 rejected)
+- Resolution rows: 510 (255 markets × ~2 rows each)
+- All resolutions via `provisional_kline`; `gamma_side` column empty throughout
+
+---
+
 ## Querying Polymarket Gamma
 
 BTC 5m up/down markets are addressed by slug with a Unix timestamp on the 5-minute epoch boundary:
