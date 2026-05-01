@@ -12,6 +12,12 @@
 - **Why:** Keeps the bot focused on trading; redeemer orchestration stays in the launcher that already owns process lifecycle. The bot’s hot path avoids extra I/O there—only an async file append on win detection and a fast file read in `sync_status`, both off the latency-critical order path.
 - **Result:** Pending live validation on the next winning resolution. Expected TUI sequence: **`[BALANCE]`** pre-balance → **`[REDEEMER]`** Launching → **`[REDEEMER]`** `STATE_CONFIRMED` → **`[BALANCE+]`** post-balance with increased pUSD.
 
+### Pre-warm token metadata cache on market rotation (2026-05-01)
+
+- **What changed:** Added `LiveClob::prefetch_token_meta()` (`src/polymarket/live_clob.rs`) and wired it fire-and-forget in `on_market_change` (`src/strategy.rs`). On every 5-minute market rotation, both token IDs (Up + Down) are pre-warmed in background tasks immediately when the new market is detected by the Gamma poller.
+- **Why:** `post_limit_buy_with_opts` calls `get_token_meta_cached` before signing. On a cache miss (guaranteed on every rotation since cache TTL matches market duration) this fires two parallel HTTP requests — tick-size + neg-risk — adding ~20ms to the first order's critical path per cycle.
+- **Result:** Pending live validation. Monitor `latency_submit_to_ack_ms` in the order CSV for first-order rows at market boundaries. Expected: drops from ~40ms to ~20ms on the first buy of each new cycle once the pre-warm completes before the signal fires.
+
 ### Strategy gating
 
 - **Edge floor (re-enabled)**: Restored enforced edge gating in `eval_signal`: BUYs now require `(fair - best_ask) >= edge_floor` (CLI `--edge-floor`, default `0.01`). Added explicit `GateFail::EdgeTooSmall` for traceability in logs/TUI.

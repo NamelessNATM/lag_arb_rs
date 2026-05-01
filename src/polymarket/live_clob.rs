@@ -234,6 +234,14 @@ impl LiveClob {
         Ok((tick_size, neg_risk))
     }
 
+    /// Pre-warm the token metadata cache for `token_id` (tick size + neg-risk).
+    /// Intended to be called fire-and-forget on market rotation so the first order
+    /// of a new cycle does not pay the ~20ms preflight cost on the critical path.
+    /// Errors are silently discarded — a cache miss at order time is handled gracefully.
+    pub async fn prefetch_token_meta(&self, token_id: String) {
+        let _ = self.get_token_meta_cached(&token_id).await;
+    }
+
     /// GTC limit buy with `postOnly = false`. Returns REST `orderID` on success.
     pub async fn post_limit_buy(
         &self,

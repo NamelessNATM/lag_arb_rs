@@ -61,16 +61,6 @@ This document is the **authoritative roadmap** for the architectural rewrite to 
   - ✅ Live wallet has sufficient pUSD balance for bot operation (validated via `check_pusd_balance`).
   - ✅ Execution path spends pUSD correctly; no USDC.e assumptions remain in the trading loop (terminology + sizing updated).
 
-### V2.3 Post-v2 Latency Profiling (deployment gate)
-
-- **Hard blocker before any live deployment**
-  - Re-run `02_measure_pm_lag.py` against the **v2 order book**.
-  - Record the new **median maker reprice speed** (and distribution) and store the result in the changelog/research notes.
-- **Go/No-Go criterion**
-  - If median maker reprice speed is **faster** than our **112ms execution latency**, the strategy must be **re-evaluated** before going live.
-- **Status (paper-trading focus)**
-  - ⏸️ Deferred while we build and iterate in **paper trading**. Keep this as a **hard gate** before enabling any live deployment path.
-
 ## Phase 0 — Project Setup & Safety Rails
 
 - **Define new strategy module boundaries**

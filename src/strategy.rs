@@ -919,6 +919,19 @@ impl LagArbStrategy {
         if let Ok(m) = self.current_market().await {
             self.rebuild_best_ask_feed(&m);
         }
+
+        // Pre-warm token metadata cache for the new market's token IDs (fire-and-forget).
+        // Removes the ~20ms tick-size + neg-risk preflight from the first order's critical path.
+        if let Some(lc) = self.live_clob.clone() {
+            if let Some(m) = self.market_manager.current_market().await {
+                for token_id in m.token_ids.values().cloned() {
+                    let lc = Arc::clone(&lc);
+                    tokio::spawn(async move {
+                        lc.prefetch_token_meta(token_id).await;
+                    });
+                }
+            }
+        }
         self.sync_status(None).await;
         Ok(())
     }
