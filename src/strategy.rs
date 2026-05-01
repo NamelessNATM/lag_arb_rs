@@ -1612,7 +1612,25 @@ impl LagArbStrategy {
                     self.session_edge_capture_sum += signal_edge;
                     self.session_edge_capture_n += 1;
                 }
-                self.inv.release(notional);
+                let clock = SystemClock;
+                let (live_net_shares, live_fee_shares) = sizing::collateral_to_shares(notional, price);
+                if let Err(e) = self.inv.commit_partial_fill(
+                    notional,
+                    notional,
+                    live_net_shares,
+                    live_fee_shares,
+                    price,
+                    &market.slug,
+                    side,
+                    token_id.to_string(),
+                    &clock,
+                ) {
+                    eprintln!("WARN: live commit_partial_fill failed (lot not recorded): {e}");
+                    self.inv.release(notional);
+                } else {
+                    self.state = BotState::ActiveMarket { slug: market.slug.clone() };
+                    self.stats.record_open();
+                }
                 self.mark_paper_dirty();
                 self.push_event(format!("Live order placed: order_id={order_id}"));
                 self.log_phase5_order_best_effort(Phase5OrderRow {

@@ -209,3 +209,27 @@ Explicitly **still deferred** (unchanged): latency injection, network jitter/fau
 - Clarified that because the bot hits the **Ask**, it must treat executions as **TAKER BUYs** for sizing/accounting.
 - Added requirement to wire fee accounting in `sizing.rs` for Polymarket fees **taken in shares**: bot spends `gross_usdc` and receives `net_shares` (gross shares minus fee taken in shares).
 
+## [2026-05-01] — Record live lots in InventoryTracker on successful order ack
+
+**Type:** Robustness
+**File(s):** src/strategy.rs
+
+### What changed
+In the live-mode success branch of `execute_buy`, replaced `self.inv.release(notional)` with
+`self.inv.commit_partial_fill(...)` using a full-fill assumption at the submitted FAK price.
+On error the reservation is released and a WARN is printed; the fallback is expected to be
+unreachable in normal operation.
+
+### Why
+Without recording a Lot, `held_lots` was always empty in live mode. `on_closed_kline` scans
+`held_lots` to determine which markets to resolve — finding nothing, it never called
+`mark_market_resolved`, never appended to `state/redeem_queue.txt`, and the redeemer binary
+never fired. Won positions accumulated on-chain unredeemed. This change closes the entire
+gap with one call replacement; the rest of the resolution and redemption pipeline was already
+correct.
+
+### Result
+Pending live validation on the next winning resolution. Expected: `[REDEEMER]` event appears
+in TUI RECENT EVENTS, `state/redeem_queue.txt` is written, launcher invokes redeemer binary,
+pUSD balance increases post-redemption.
+
