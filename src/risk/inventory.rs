@@ -71,6 +71,10 @@ pub struct PendingRedemption {
     pub basis_pusd: f64,
     pub pending_started_at_ms: Option<u64>,
     pub redeem_after_ms: u64,
+    #[serde(default)]
+    pub condition_id: Option<String>,
+    #[serde(default)]
+    pub market_slug: Option<String>,
 }
 
 impl PendingRedemption {
@@ -81,6 +85,8 @@ impl PendingRedemption {
             basis_pusd,
             pending_started_at_ms: None,
             redeem_after_ms: redeem_after.as_millis() as u64,
+            condition_id: None,
+            market_slug: None,
         }
     }
 
@@ -383,12 +389,33 @@ impl InventoryTracker {
         Ok(())
     }
 
+    pub fn complete_redemption_by_condition_id(
+        &mut self,
+        condition_id: &str,
+    ) -> Result<bool, InventoryError> {
+        if let Some(pos) = self
+            .pending_redemptions
+            .iter()
+            .position(|r| r.condition_id.as_deref() == Some(condition_id))
+        {
+            let v = self.pending_redemptions[pos].value_pusd;
+            let basis = self.pending_redemptions[pos].basis_pusd;
+            self.complete_redemption(v, basis)?;
+            self.pending_redemptions.remove(pos);
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
+
     pub fn mark_market_resolved(
         &mut self,
         slug: &str,
         resolved_side: Side,
         clock: &dyn Clock,
         redeem_after: Duration,
+        condition_id: Option<String>,
+        market_slug: Option<String>,
     ) -> Result<ResolutionSummary, InventoryError> {
         let lots_here: Vec<Lot> = self
             .held_lots
@@ -424,6 +451,8 @@ impl InventoryTracker {
         if winner_shares > 0.0 {
             self.add_pending_redemption_value(winner_shares)?;
             let mut pr = PendingRedemption::new(winner_shares, winner_basis, redeem_after);
+            pr.condition_id = condition_id;
+            pr.market_slug = market_slug.or_else(|| Some(slug.to_string()));
             pr.start_pending(clock);
             self.pending_redemptions.push(pr);
         }

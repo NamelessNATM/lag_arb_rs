@@ -292,8 +292,15 @@ fn paper_inventory_round_trip_and_resume_redemption_timer() {
         cost_basis_pusd: 1.5,
         bought_at_ms: clock.now_ms(),
     });
-    inv.mark_market_resolved("m1", Side::Up, &clock, std::time::Duration::from_secs(3))
-        .unwrap();
+    inv.mark_market_resolved(
+        "m1",
+        Side::Up,
+        &clock,
+        std::time::Duration::from_secs(3),
+        None,
+        None,
+    )
+    .unwrap();
 
     // Save then load.
     inventory_persist::save_inventory_atomic(&path, &inv).unwrap();
@@ -524,6 +531,8 @@ fn redemption_credits_free_and_scales_max_buys_per_market() {
         Side::Up,
         &clock,
         std::time::Duration::from_secs(3),
+        None,
+        None,
     )
     .unwrap();
 

@@ -4,10 +4,10 @@
 //! to ingest Binance + Polymarket books and emit BUY-only intents.
 
 use std::collections::{HashMap, HashSet};
+use std::io::{ErrorKind, Write};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use std::path::PathBuf;
-use std::io::Write;
 
 use thiserror::Error;
 use tokio::sync::broadcast;
@@ -53,6 +53,25 @@ const MIN_TARGET_NET_SHARES: f64 = 5.0;
 /// Absolute hard ceiling on notional per fill (additional balance-aware cap applies too).
 const MAX_NOTIONAL_PER_TRADE_PUSD: f64 = 40.0;
 const REDEMPTION_DELAY: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// Launcher IPC: lines matching this prefix are kept on disk for `poll_redeemer_confirmations`
+/// (see `sync_status` drain) and are not duplicated into the TUI event buffer.
+const LAUNCHER_INJECT_PATH: &str = "state/launcher_inject.txt";
+const REDEEMER_STATE_CONFIRMED_PREFIX: &str = "[REDEEMER] STATE_CONFIRMED for ";
+
+fn line_is_redeemer_state_confirmed(line: &str) -> bool {
+    line.trim_end()
+        .strip_prefix(REDEEMER_STATE_CONFIRMED_PREFIX)
+        .is_some()
+}
+
+/// Returns the `condition_id` when the line is a well-formed STATE_CONFIRMED marker.
+fn redeemer_state_confirmed_condition_id(line: &str) -> Option<&str> {
+    let line = line.trim_end();
+    let rest = line.strip_prefix(REDEEMER_STATE_CONFIRMED_PREFIX)?;
+    let id = rest.trim();
+    (!id.is_empty()).then_some(id)
+}
 
 const BTC_5M_PARAMS: FairPriceParams = FairPriceParams {
     sigma_bps_per_sqrt_s: 0.581,
@@ -699,7 +718,14 @@ impl LagArbStrategy {
             let clock = SystemClock;
             let summary = self
                 .inv
-                .mark_market_resolved(&slug, resolved, &clock, REDEMPTION_DELAY)
+                .mark_market_resolved(
+                    &slug,
+                    resolved,
+                    &clock,
+                    REDEMPTION_DELAY,
+                    None,
+                    None,
+                )
                 .map_err(|e| StrategyError::ExecutionFailed(e.to_string()))?;
             self.apply_resolution_summary(summary);
 
@@ -858,9 +884,13 @@ impl LagArbStrategy {
         }
 
         let mut vol_interval = tokio::time::interval(Duration::from_secs(60 * 60));
+        let mut redeemer_poll_interval = tokio::time::interval(Duration::from_secs(10));
 
         loop {
             tokio::select! {
+                _ = redeemer_poll_interval.tick(), if !self.cfg.paper => {
+                    self.poll_redeemer_confirmations().await?;
+                }
                 _ = vol_interval.tick(), if self.cfg.coin.eq_ignore_ascii_case("BTC") => {
                     self.telemetry_check_btc_realized_vol_24h().await;
                 }
@@ -1709,6 +1739,30 @@ impl LagArbStrategy {
         self.emit_status_udp();
     }
 
+    async fn poll_redeemer_confirmations(&mut self) -> Result<(), StrategyError> {
+        let contents = match std::fs::read_to_string(LAUNCHER_INJECT_PATH) {
+            Ok(c) => c,
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(StrategyError::ExecutionFailed(e.to_string())),
+        };
+        for line in contents.lines() {
+            let Some(condition_id) = redeemer_state_confirmed_condition_id(line) else {
+                continue;
+            };
+            match self.inv.complete_redemption_by_condition_id(condition_id) {
+                Ok(true) => {
+                    self.push_event(
+                        "[REDEEMER] Winnings redeemed on-chain, bankroll updated".to_string(),
+                    );
+                    self.sync_status(None).await;
+                }
+                Ok(false) => {}
+                Err(e) => return Err(StrategyError::ExecutionFailed(e.to_string())),
+            }
+        }
+        Ok(())
+    }
+
     async fn sync_status(&mut self, _current_price: Option<f64>) {
         let snap: &mut StatusSnapshot = &mut self.status;
 
@@ -1883,15 +1937,25 @@ impl LagArbStrategy {
         snap.recent_events = self.log_buffer.snapshot();
 
         // Drain launcher-injected TUI events (file-based IPC; fast no-op if file absent).
-        if let Ok(contents) = std::fs::read_to_string("state/launcher_inject.txt") {
+        // STATE_CONFIRMED lines stay in the file (rewritten) for `poll_redeemer_confirmations`
+        // and are not pushed to the TUI (avoids repeating on every book tick).
+        if let Ok(contents) = std::fs::read_to_string(LAUNCHER_INJECT_PATH) {
             if !contents.is_empty() {
-                // Clear the file atomically before processing to avoid re-reading.
-                let _ = std::fs::write("state/launcher_inject.txt", b"");
+                let mut kept: Vec<String> = Vec::new();
                 for line in contents.lines() {
-                    if !line.is_empty() {
+                    if line_is_redeemer_state_confirmed(line) {
+                        kept.push(line.to_string());
+                    } else if !line.is_empty() {
                         snap.recent_events.push(line.to_string());
                     }
                 }
+                let _ = if kept.is_empty() {
+                    std::fs::write(LAUNCHER_INJECT_PATH, b"")
+                } else {
+                    let mut out = kept.join("\n");
+                    out.push('\n');
+                    std::fs::write(LAUNCHER_INJECT_PATH, out)
+                };
                 // Cap to avoid unbounded growth.
                 while snap.recent_events.len() > 50 {
                     snap.recent_events.remove(0);
@@ -2273,7 +2337,7 @@ impl Phase4PaperEngine {
         };
         let _ = self
             .inv
-            .mark_market_resolved(old_slug, resolved, clock, REDEMPTION_DELAY)?;
+            .mark_market_resolved(old_slug, resolved, clock, REDEMPTION_DELAY, None, None)?;
 
         self.last_favored_side = None;
         self.last_fp_up = None;

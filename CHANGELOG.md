@@ -24,6 +24,14 @@ Replace `{UNIX_EPOCH_5M_BOUNDARY}` with the boundary timestamp for the window yo
 - **Why:** Keeps the bot focused on trading; redeemer orchestration stays in the launcher that already owns process lifecycle. The bot’s hot path avoids extra I/O there—only an async file append on win detection and a fast file read in `sync_status`, both off the latency-critical order path.
 - **Result:** Pending live validation on the next winning resolution. Expected TUI sequence: **`[BALANCE]`** pre-balance → **`[REDEEMER]`** Launching → **`[REDEEMER]`** `STATE_CONFIRMED` → **`[BALANCE+]`** post-balance with increased pUSD.
 
+### Gate live bankroll on redeemer confirmation (2026-05-01)
+
+- **Type:** Robustness
+- **File(s):** `src/risk/inventory.rs`, `src/strategy.rs`
+- **What changed:** `PendingRedemption` now carries `condition_id` and `market_slug` fields (serde-defaulted for backward compatibility). `InventoryTracker` gains `complete_redemption_by_condition_id` which promotes winnings to spendable only when called explicitly. In live mode, a 10-second poll reads `state/launcher_inject.txt` for `[REDEEMER] STATE_CONFIRMED for {condition_id}` lines written by the launcher after successful on-chain redemption; on match, winnings graduate from `winning_value_pending_redemption_pusd` to `free_pusd` and `sync_status` is called so the TUI and kill-switch reflect the updated bankroll immediately. `sync_status` now preserves `STATE_CONFIRMED` lines in the inject file (rather than consuming them) so the poll can observe them; all other inject lines are consumed into TUI events as before.
+- **Why:** Previously the bot could size the next trade against phantom capital — drift resolves in milliseconds but gamma confirmation and on-chain redemption take 1–2 minutes. Winnings are now only spendable after the redeemer confirms them on-chain, eliminating the phantom bankroll window.
+- **Result:** Pending live validation on next winning resolution. Expected sequence: drift resolves → `winning_value_pending_redemption_pusd` holds funds → redeemer runs → launcher writes `STATE_CONFIRMED` → poll fires within 10s → `free_pusd` increases → next trade sizes correctly.
+
 ### Seed live InventoryTracker from on-chain pUSD balance (2026-05-01)
 
 - **Type:** Robustness
