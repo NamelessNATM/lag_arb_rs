@@ -370,6 +370,7 @@ impl LiveClob {
                 .l2_headers("POST", path, &serialized)
                 .map_err(|e| ClobSubmitError::Network(format!("l2 headers: {e}")))?;
 
+            eprintln!("[CLOB_REQUEST_BODY] {}", serialized);
             let start = std::time::Instant::now();
             let resp_res = self
                 .http
