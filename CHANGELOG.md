@@ -1,3 +1,15 @@
+## Querying Polymarket Gamma
+
+BTC 5m up/down markets are addressed by slug with a Unix timestamp on the 5-minute epoch boundary:
+
+```bash
+curl -s "https://gamma-api.polymarket.com/markets/slug/btc-updown-5m-{UNIX_EPOCH_5M_BOUNDARY}"
+```
+
+Replace `{UNIX_EPOCH_5M_BOUNDARY}` with the boundary timestamp for the window you want (seconds since epoch, aligned to 5-minute intervals for that series).
+
+---
+
 ## Unreleased
 
 ### Standalone redeemer binary (2026-05-01)
