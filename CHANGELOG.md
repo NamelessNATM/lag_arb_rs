@@ -20,6 +20,7 @@
 
 - **`plumbing_test`**: Issue a best-effort `GET {clob_host}/time` via a short-lived `reqwest::Client` (TCP_NODELAY, 5s timeout) immediately before `LiveClob::new()`, so the first timed place/cancel measures a warm TLS path instead of paying a cold reconnect after tens of seconds of unrelated setup.
 - **`Cargo.toml`**: Removed the `http2` feature from `reqwest`, leaving HTTP/1.1 + keep-alive for sequential CLOB requests where HTTP/2 multiplexing offers little benefit but adds connection setup (e.g. SETTINGS) overhead.
+- **Metadata HTTP clients**: Enabled `tcp_nodelay(true)` on `reqwest::Client` builders in `src/polymarket/clob.rs` (`ClobClient::new` and the `new_stub` fallback) and `src/polymarket/gamma.rs` (`GammaClient::new`) so tick/book metadata and Gamma market discovery align with the tuned plumbing / execution HTTP stack.
 
 ### Execution sizing
 
