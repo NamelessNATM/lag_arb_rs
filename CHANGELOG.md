@@ -12,6 +12,14 @@
 - **Why:** Keeps the bot focused on trading; redeemer orchestration stays in the launcher that already owns process lifecycle. The bot’s hot path avoids extra I/O there—only an async file append on win detection and a fast file read in `sync_status`, both off the latency-critical order path.
 - **Result:** Pending live validation on the next winning resolution. Expected TUI sequence: **`[BALANCE]`** pre-balance → **`[REDEEMER]`** Launching → **`[REDEEMER]`** `STATE_CONFIRMED` → **`[BALANCE+]`** post-balance with increased pUSD.
 
+### Remove dead warm_client block from plumbing_test (2026-05-01)
+
+- **Type:** Instrumentation
+- **File(s):** `src/bin/plumbing_test.rs`
+- **What changed:** Removed the scoped `warm_client` block (and its accompanying comment) that fired a `GET /time` request immediately before `LiveClob::new()`. The block built and immediately dropped a throwaway `reqwest::Client`, so the TLS warm-up hit a socket that was never reused. `LiveClob::new()` constructs its own internal client and warms the connection itself.
+- **Why:** The dead block made the first timed order measurement look artificially warm due to incidental OS-level TCP/TLS state bleed from the discarded client. Removing it gives the plumbing_test honest, reproducible first-order RTT numbers.
+- **Result:** No change to true CLOB latency. Place RTT confirmed at P50 ~21 ms, cancel P50 ~20 ms across N=5 runs. First and second order RTTs are statistically identical (delta 0–9 ms, within jitter), confirming `LiveClob::new()` handles connection warm-up correctly on its own.
+
 ### Pre-warm token metadata cache on market rotation (2026-05-01)
 
 - **What changed:** Added `LiveClob::prefetch_token_meta()` (`src/polymarket/live_clob.rs`) and wired it fire-and-forget in `on_market_change` (`src/strategy.rs`). On every 5-minute market rotation, both token IDs (Up + Down) are pre-warmed in background tasks immediately when the new market is detected by the Gamma poller.
@@ -36,7 +44,7 @@
 
 ### Plumbing test & CLOB HTTP stack
 
-- **`plumbing_test`**: Issue a best-effort `GET {clob_host}/time` via a short-lived `reqwest::Client` (TCP_NODELAY, 5s timeout) immediately before `LiveClob::new()`, so the first timed place/cancel measures a warm TLS path instead of paying a cold reconnect after tens of seconds of unrelated setup.
+- **`plumbing_test`**: Relies on `LiveClob::new()` for TLS/connection warm-up; no separate throwaway client/`GET /time` before construction (removed 2026-05-01 — dead socket never reused by `LiveClob`).
 - **`Cargo.toml`**: Removed the `http2` feature from `reqwest`, leaving HTTP/1.1 + keep-alive for sequential CLOB requests where HTTP/2 multiplexing offers little benefit but adds connection setup (e.g. SETTINGS) overhead.
 - **Metadata HTTP clients**: Enabled `tcp_nodelay(true)` on `reqwest::Client` builders in `src/polymarket/clob.rs` (`ClobClient::new` and the `new_stub` fallback) and `src/polymarket/gamma.rs` (`GammaClient::new`) so tick/book metadata and Gamma market discovery align with the tuned plumbing / execution HTTP stack.
 
