@@ -118,6 +118,9 @@ impl LiveClob {
         let builder_code = read_builder_code_env().context("POLY_BUILDER_CODE")?;
         let http = reqwest::Client::builder()
             .timeout(std::time::Duration::from_secs(30))
+            .tcp_nodelay(true)
+            .pool_idle_timeout(None)
+            .pool_max_idle_per_host(4)
             .build()?;
 
         let creds = derive_api_key(&http, &host, &signer).await?;
