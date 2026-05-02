@@ -45,6 +45,7 @@ pub struct StatusSnapshot {
     pub down_ask: Option<f64>,
 
     // Signal outputs.
+    pub ofi_norm: Option<f64>,
     pub fair_price: Option<f64>,
     pub fair_edge: Option<f64>,
     /// Approximate expected profit per \$1 of premium at the favored ask: `(fair - ask) / ask`.
@@ -116,6 +117,7 @@ impl Default for StatusSnapshot {
             ask_age_ms: None,
             up_ask: None,
             down_ask: None,
+            ofi_norm: None,
             fair_price: None,
             fair_edge: None,
             ev_per_usd_staked: None,

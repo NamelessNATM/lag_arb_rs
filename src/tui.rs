@@ -421,10 +421,11 @@ fn render_market_overview(area: Rect, f: &mut Frame<'_>, s: &StatusSnapshot) {
 }
 
 fn render_algo_gates(area: Rect, f: &mut Frame<'_>, s: &StatusSnapshot) {
-    let drift = s.drift_bps_raw.map(|d| format!("{d:+.2}bps")).unwrap_or_else(|| "—".to_string());
+    let ofi = s
+        .ofi_norm
+        .map(|v| format!("{v:+.2}"))
+        .unwrap_or_else(|| "—".to_string());
     let tau = s.time_left_s.map(|t| format!("{t}s")).unwrap_or_else(|| "—".to_string());
-    let fair = fmt_opt_f64_4dp(s.fair_price);
-    let edge = s.fair_edge.map(|e| format!("{e:+.4}")).unwrap_or_else(|| "—".to_string());
 
     let gate = |ok: bool| -> Span<'static> {
         if ok {
@@ -437,12 +438,9 @@ fn render_algo_gates(area: Rect, f: &mut Frame<'_>, s: &StatusSnapshot) {
     let reason = s.gate_fail_reason.clone().unwrap_or_else(|| "—".to_string());
 
     let lines = vec![
-        Line::from(format!(
-            "Signal: Drift {drift} | Tau {tau} | Fair {fair} | Edge {edge} (ref_floor {:.2})",
-            s.edge_floor
-        )),
+        Line::from(format!("Signal: OFI {ofi} | Tau {tau}")),
         Line::from(vec![
-            Span::raw("Gates : Drift["),
+            Span::raw("Gates : OFI["),
             gate(s.drift_ok),
             Span::raw("] | Time["),
             gate(s.time_ok),
