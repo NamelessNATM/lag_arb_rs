@@ -1745,10 +1745,6 @@ impl LagArbStrategy {
             Ok((order_id, http_rtt_ms)) => {
                 let latency_http_rtt_ms =
                     Some(u64::try_from(http_rtt_ms).unwrap_or(u64::MAX));
-                if signal_edge.is_finite() {
-                    self.session_edge_capture_sum += signal_edge;
-                    self.session_edge_capture_n += 1;
-                }
                 let clock = SystemClock;
                 let (live_net_shares, live_fee_shares) = sizing::collateral_to_shares(notional, price);
                 if let Err(e) = self.inv.commit_partial_fill(
@@ -1762,14 +1758,18 @@ impl LagArbStrategy {
                     token_id.to_string(),
                     &clock,
                 ) {
-                    eprintln!("WARN: live commit_partial_fill failed (lot not recorded): {e}");
+                    self.push_event(format!("WARN: live order acked but lot not recorded (capital released): order_id={order_id}, err={e}"));
                     self.inv.release(notional);
                 } else {
                     self.state = BotState::ActiveMarket { slug: market.slug.clone() };
                     self.stats.record_open();
+                    if signal_edge.is_finite() {
+                        self.session_edge_capture_sum += signal_edge;
+                        self.session_edge_capture_n += 1;
+                    }
+                    self.push_event(format!("Live order placed: order_id={order_id}"));
                 }
                 self.mark_paper_dirty();
-                self.push_event(format!("Live order placed: order_id={order_id}"));
                 self.log_phase5_order_best_effort(Phase5OrderRow {
                     timestamp_ms: now_ms(),
                     decision_tick_id,
@@ -1791,8 +1791,16 @@ impl LagArbStrategy {
                 });
             }
             Err(e) => {
+                // FAK killed or rejected — no lot committed, notional released. Do NOT call commit_partial_fill.
                 self.inv.release(notional);
                 self.mark_paper_dirty();
+                let error_class = match &e {
+                    ExecutionError::Rejected(_) | ExecutionError::Auth(_) => ErrorClass::Rejected,
+                    ExecutionError::Transient(_)
+                    | ExecutionError::Clob(_)
+                    | ExecutionError::LiveExecutionDisabled => ErrorClass::Transient,
+                };
+                let err_string = e.to_string();
                 self.log_phase5_order_best_effort(Phase5OrderRow {
                     timestamp_ms: now_ms(),
                     decision_tick_id,
@@ -1809,10 +1817,10 @@ impl LagArbStrategy {
                     latency_submit_to_ack_ms: Some(ack_ms),
                     latency_http_rtt_ms: None,
                     response_status: "live_err".to_string(),
-                    error_class: ErrorClass::Transient,
-                    error: Some(e.to_string()),
+                    error_class,
+                    error: Some(err_string.clone()),
                 });
-                return Err(StrategyError::ExecutionFailed(e.to_string()));
+                return Err(StrategyError::ExecutionFailed(err_string));
             }
         }
 

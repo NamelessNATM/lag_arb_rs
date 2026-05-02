@@ -1,3 +1,35 @@
+## [2026-05-02] — Gate "Live order placed" log and edge stats on successful lot commit
+
+**Type:** Robustness / Error Handling
+**File(s):** `src/strategy.rs`
+
+### What changed
+
+In the live execution arm of `execute_buy`, moved `session_edge_capture_sum` /
+`session_edge_capture_n` increment and the "Live order placed" `push_event` inside
+the `else` block that only runs after `commit_partial_fill` succeeds. The
+commit-failure path now emits an explicit WARN event instead of the misleading
+"Live order placed" message. In the `Err(e)` arm (FAK kill / rejection), fixed
+`error_class` from the hardcoded `Transient` to a match on the actual error
+variant so FAK kills are correctly labelled `Rejected` in the Phase5 CSV.
+
+### Why
+
+"Live order placed" was firing for any HTTP 200 ack regardless of whether the
+lot was actually recorded in `InventoryTracker`. This created phantom log
+entries that made FAK-killed orders appear as successful placements. Session edge
+stats advanced even when no lot was booked. FAK kills were mislabelled as
+`Transient` in the CSV, corrupting any downstream analysis that filters by error
+class.
+
+### Result
+
+"Live order placed" now has a 1:1 relationship with a committed lot. PnL and
+bankroll changes at resolution are guaranteed to trace back to a "Live order
+placed" event. FAK kills log as `Rejected` in Phase5 CSV.
+
+---
+
 ## [2026-05-02] — Remove redeemer pipeline; restore time-based redemption for live mode
 
 **Type:** Robustness
