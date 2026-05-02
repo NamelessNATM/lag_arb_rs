@@ -15,7 +15,7 @@ use super::binance_ofi::OfiSnapshot;
 use super::binance_vpin::VpinSnapshot;
 
 const KLINE_WS_URL: &str = "wss://stream.binance.com:9443/ws/btcusdt@kline_5m";
-const KLINE_REST_URL: &str = "https://api.binance.com/api/v3/klines?symbol=BTCUSDT&interval=5m&limit=2016";
+const KLINE_REST_URL: &str = "https://api.binance.com/api/v3/klines?symbol=BTCUSDT&interval=5m&limit=480";
 const BAR_CAPACITY: usize = 2016;
 const SI_LOOKBACKS: [usize; 4] = [12, 24, 96, 480];
 const SI_THRESHOLD: f64 = 0.15;

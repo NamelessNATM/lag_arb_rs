@@ -1,3 +1,28 @@
+## [2026-05-02] — VAR-SI REST backfill reduced from 2016 to 480 bars
+
+**Type:** Robustness  
+**File(s):** `src/feeds/binance_var_si.rs`
+
+### What changed
+
+Changed KLINE_REST_URL limit from 2016 (7 days) to 480 (40 hours).
+
+### Why
+
+The 7-day backfill was seeded from a local dataset on the development laptop and
+was not available on the EC2 server. 480 bars is the minimum needed to satisfy
+the longest SI lookback (SI_LOOKBACKS max = 480) and the VAR minimum observation
+window (VAR_MIN_OBS = 60). All SI features are active immediately at startup.
+The bar deque grows from 480 toward the 2016-bar cap (BAR_CAPACITY) over the
+following ~6.5 days of live WS closed-kline appends.
+
+### Result
+
+EC2 cold-start now seeds a fully-operational VAR+SI model from a single Binance
+REST call (~40 hours of 5m bars) with no dependency on local kline files.
+
+---
+
 ## [2026-05-02] — VAR combiner + Separation Index (Formula 5 + 6)
 
 **Type:** Strategy / Instrumentation  
@@ -11,7 +36,7 @@ Added `BinanceVarSiFeed` implementing **Formula 6 (Separation Index)** and **For
 
 **Formula 5 — VAR:** Maintains a 288-row (24h) rolling window of aligned feature vectors `[direction, OFI, VPIN, κ, Hawkes-n, Markov-prior, SI-active features]`. On every kline close, refits a Ridge-regularised (λ=0.01) VAR(1) via nalgebra LU decomposition and caches `β` coefficients. **On every atomic signal update** (OFI bucket, VPIN bucket, Hawkes re-fit, Markov snap), immediately re-runs inference against the cached `β` with fresh live values and emits a new `VarSiSnapshot { p_up, p_down, raw_score, n_obs, active_si_count }`. Prediction is therefore **continuous** — the `p_up` / `p_down` signal is at most one OFI event stale (~100ms), not 5 minutes stale.
 
-Startup REST backfill seeds 2016 bars (7 days) so the 60-row VAR minimum is met immediately; no cold-start delay. `var_p_up`, `var_p_down`, `var_raw_score`, `si_active_count` added to `StatusSnapshot`. TUI algo-gates line extended with `VAR {p_up}/{p_down} SI:{n_active}`.
+Startup REST backfill seeds 480 bars (~40h) from Binance REST so the VAR minimum and SI lookbacks are met immediately; live WS appends grow the deque toward the 2016-bar cap (see VAR-SI REST backfill entry above). No cold-start delay for inference. `var_p_up`, `var_p_down`, `var_raw_score`, `si_active_count` added to `StatusSnapshot`. TUI algo-gates line extended with `VAR {p_up}/{p_down} SI:{n_active}`.
 
 ### Why
 
