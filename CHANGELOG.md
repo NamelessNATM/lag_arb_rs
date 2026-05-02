@@ -1,3 +1,34 @@
+## [2026-05-02] — Hawkes branching ratio + κ feeds (Formula 3A/3B)
+
+**Type:** Strategy / Instrumentation  
+**File(s):** `src/feeds/binance_hawkes_kappa.rs` (new), `src/feeds/mod.rs`, `src/status.rs`, `src/tui.rs`
+
+### What changed
+
+Added `BinanceHawkesKappaFeed` with two independent sub-feeds. Loop A subscribes to
+`btcusdt@aggTrade`, maintains a 500-trade rolling deque, and every 25 trades re-fits a
+single-component exponential Hawkes process (μ, α) with fixed β=10/s via 12 gradient-ascent
+steps on the recursive log-likelihood, reporting branching ratio n = α/β. Loop B subscribes
+to `btcusdt@depth20@100ms`, throttled to one fit per 5 events (~500ms), fitting the
+Avellaneda-Stoikov exponential decay λ(δ) = A·exp(−κδ) across the first 10 ask levels via
+OLS on log(size) ~ −κ·δ, with a 20-snapshot κ history for kappa_delta. Both loops reconnect
+with exponential backoff (1→60s). `hawkes_n`, `kappa`, `kappa_delta` added to
+`StatusSnapshot`; TUI `render_algo_gates` extended to display both values.
+
+### Why
+
+Formulas 3A and 3B in the signal stack build order. Branching ratio distinguishes
+self-sustaining endogenous flow from one-off exogenous shocks. κ identifies whether takers
+are aggressive enough to push price. Both are off the execution hot path — cached and read
+at signal time.
+
+### Result
+
+`cargo build` clean. Feed not yet started from bot; TUI fields show `—` until wiring thread.
+Next: Formula 4 (Markov transition matrix).
+
+---
+
 ## [2026-05-02] — VPIN feed (Formula 2)
 
 **Type:** Strategy / Instrumentation  
@@ -27,7 +58,7 @@ thread.
 ### Result
 
 `cargo build` clean. Feed compiles and is importable. VPIN displays as `—` in TUI
-until the feed is wired and started. Next thread: Hawkes + κ.
+until the feed is wired and started. Hawkes + κ: see Formula 3A/3B entry above.
 
 ---
 

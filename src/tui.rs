@@ -432,6 +432,15 @@ fn render_algo_gates(area: Rect, f: &mut Frame<'_>, s: &StatusSnapshot) {
     } else {
         format!("{vpin:.3} ({vpin_pctile:.0}p)")
     };
+    let hawkes_n_str = s
+        .hawkes_n
+        .map(|v| format!("{v:.3}"))
+        .unwrap_or_else(|| "—".to_string());
+    let kappa_str = match (s.kappa, s.kappa_delta) {
+        (Some(k), Some(dk)) => format!("{k:.1} ({dk:+.1})"),
+        (Some(k), None) => format!("{k:.1}"),
+        _ => "—".to_string(),
+    };
     let tau = s.time_left_s.map(|t| format!("{t}s")).unwrap_or_else(|| "—".to_string());
 
     let gate = |ok: bool| -> Span<'static> {
@@ -445,7 +454,9 @@ fn render_algo_gates(area: Rect, f: &mut Frame<'_>, s: &StatusSnapshot) {
     let reason = s.gate_fail_reason.clone().unwrap_or_else(|| "—".to_string());
 
     let lines = vec![
-        Line::from(format!("Signal: OFI {ofi} | VPIN {vpin_str} | Tau {tau}")),
+        Line::from(format!(
+            "Signal: OFI {ofi} | VPIN {vpin_str} | Hawkes n={hawkes_n_str} | κ={kappa_str} | Tau {tau}"
+        )),
         Line::from(vec![
             Span::raw("Gates : OFI["),
             gate(s.drift_ok),
