@@ -60,10 +60,6 @@ name = "check_pusd_balance"
 path = "src/bin/check_pusd_balance.rs"
 
 [[bin]]
-name = "replay_ticks_cf"
-path = "src/bin/replay_ticks_cf.rs"
-
-[[bin]]
 name = "bot"
 path = "src/bin/bot.rs"
 

@@ -10,7 +10,6 @@ pub mod status;
 
 // Phase 0 module boundaries (facades for incremental migration).
 pub mod feeds;
-pub mod signals;
 pub mod execution;
 pub mod risk;
 pub mod logging;

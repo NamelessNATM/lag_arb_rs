@@ -1,3 +1,28 @@
+## [2026-05-02] — Remove dead drift code (replay_ticks_cf + fair_price)
+
+**Type:** Code Cleanup
+**File(s):** `src/bin/replay_ticks_cf.rs` (deleted), `src/signals/fair_price.rs` (deleted),
+             `src/signals/mod.rs` (updated or deleted), `Cargo.toml`
+
+### What changed
+
+Deleted `replay_ticks_cf` binary and `signals::fair_price` module. The replay tool was a
+research script that simulated the old Gaussian drift strategy and was the sole consumer of the
+Gaussian CDF model. Both were dead code — `eval_signal` uses VAR/Kelly exclusively.
+
+### Why
+
+Every `cargo build --release` (run by the launcher on startup) was compiling a dead binary
+that referenced the old strategy. Removal eliminates old drift code from the compile graph,
+reduces build time, and prevents any accidental reference to the Gaussian model.
+
+### Result
+
+`cargo build --all-targets` clean. Launcher startup build is faster. No old drift code remains
+in any compiled artifact.
+
+---
+
 ## [2026-05-02] — Replace drift model with VAR/SI signal (strategy wiring)
 
 **Type:** Strategy  
