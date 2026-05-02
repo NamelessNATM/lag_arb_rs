@@ -8,8 +8,10 @@ pub mod binance_spot;
 pub mod binance_ofi;
 pub mod binance_vpin;
 pub mod binance_hawkes_kappa;
+pub mod binance_markov;
 pub use binance_vpin::{BinanceVpinFeed, VpinSnapshot};
 pub use binance_hawkes_kappa::{BinanceHawkesKappaFeed, HawkesKappaSnapshot};
+pub use binance_markov::{BinanceMarkovFeed, MarkovSnapshot};
 pub use binance_spot::ClosedKline;
 pub mod polymarket_book;
 

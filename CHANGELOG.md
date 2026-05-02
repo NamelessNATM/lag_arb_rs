@@ -1,3 +1,34 @@
+## [2026-05-02] — Markov transition matrix feed (Formula 4)
+
+**Type:** Strategy / Instrumentation  
+**File(s):** `src/feeds/binance_markov.rs` (new), `src/feeds/mod.rs`, `src/status.rs`, `src/tui.rs`
+
+### What changed
+
+Added `BinanceMarkovFeed` — subscribes to `btcusdt@kline_5m`, maintains a rolling
+deque of up to 2016 classified 5m log-return states (7 days), builds a 5×5 transition
+count matrix from adjacent state pairs, and row-normalises to produce P. On each closed
+kline emits `MarkovSnapshot` with `p_up = P[i][3] + P[i][4]` and
+`p_down = P[i][0] + P[i][1]` for the current state i. REST backfill at startup seeds
+2016 candles from Binance so the prior is live before the first WS kline closes.
+`markov_p_up` and `markov_p_down` added to `StatusSnapshot`; TUI algo-gates panel
+extended to display `Markov {p_up:.2}/{p_down:.2}`.
+
+### Why
+
+Formula 4 in the signal stack build order. The transition matrix provides an empirical
+Bayesian prior on direction before any microstructure signal fires. Prior strength
+(>0.58 → strong) will later modulate OFI confirmation thresholds in the VAR combiner
+thread. Zero hot-path cost — matrix is rebuilt at kline close (~every 5m) and queried
+as an O(1) array read at signal time.
+
+### Result
+
+`cargo build --all-targets` clean. Feed not yet started from bot entry point; TUI
+fields show `—/—` until wiring thread. Next: Formula 5 (VAR combiner + SI).
+
+---
+
 ## [2026-05-02] — Hawkes branching ratio + κ feeds (Formula 3A/3B)
 
 **Type:** Strategy / Instrumentation  
@@ -25,7 +56,7 @@ at signal time.
 ### Result
 
 `cargo build` clean. Feed not yet started from bot; TUI fields show `—` until wiring thread.
-Next: Formula 4 (Markov transition matrix).
+Next: Formula 5 (VAR combiner + SI).
 
 ---
 

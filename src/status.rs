@@ -51,6 +51,8 @@ pub struct StatusSnapshot {
     pub hawkes_n: Option<f64>,       // Hawkes branching ratio n = α/β
     pub kappa: Option<f64>,          // AS price-sensitivity κ (higher = range-bound)
     pub kappa_delta: Option<f64>,    // κ trend: negative = falling κ = breakout signal
+    pub markov_p_up: Option<f64>,    // Markov prior: P(next candle UP) from current state
+    pub markov_p_down: Option<f64>,  // Markov prior: P(next candle DOWN) from current state
     pub fair_price: Option<f64>,
     pub fair_edge: Option<f64>,
     /// Approximate expected profit per \$1 of premium at the favored ask: `(fair - ask) / ask`.
@@ -128,6 +130,8 @@ impl Default for StatusSnapshot {
             hawkes_n: None,
             kappa: None,
             kappa_delta: None,
+            markov_p_up: None,
+            markov_p_down: None,
             fair_price: None,
             fair_edge: None,
             ev_per_usd_staked: None,

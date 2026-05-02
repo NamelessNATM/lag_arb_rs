@@ -442,6 +442,10 @@ fn render_algo_gates(area: Rect, f: &mut Frame<'_>, s: &StatusSnapshot) {
         _ => "—".to_string(),
     };
     let tau = s.time_left_s.map(|t| format!("{t}s")).unwrap_or_else(|| "—".to_string());
+    let markov_str = match (s.markov_p_up, s.markov_p_down) {
+        (Some(u), Some(d)) => format!("{u:.2}/{d:.2}"),
+        _ => "—/—".to_string(),
+    };
 
     let gate = |ok: bool| -> Span<'static> {
         if ok {
@@ -455,7 +459,7 @@ fn render_algo_gates(area: Rect, f: &mut Frame<'_>, s: &StatusSnapshot) {
 
     let lines = vec![
         Line::from(format!(
-            "Signal: OFI {ofi} | VPIN {vpin_str} | Hawkes n={hawkes_n_str} | κ={kappa_str} | Tau {tau}"
+            "Signal: OFI {ofi} | VPIN {vpin_str} | Hawkes n={hawkes_n_str} | κ={kappa_str} | Tau {tau} | Markov {markov_str}"
         )),
         Line::from(vec![
             Span::raw("Gates : OFI["),
