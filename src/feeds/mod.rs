@@ -9,6 +9,8 @@ pub mod binance_ofi;
 pub mod binance_vpin;
 pub mod binance_hawkes_kappa;
 pub mod binance_markov;
+pub mod binance_var_si;
+pub use binance_var_si::{BinanceVarSiFeed, VarSiSnapshot};
 pub use binance_vpin::{BinanceVpinFeed, VpinSnapshot};
 pub use binance_hawkes_kappa::{BinanceHawkesKappaFeed, HawkesKappaSnapshot};
 pub use binance_markov::{BinanceMarkovFeed, MarkovSnapshot};

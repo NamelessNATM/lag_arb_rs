@@ -471,6 +471,10 @@ impl LagArbStrategy {
             status: StatusSnapshot {
                 coin: config.coin.clone(),
                 paper: config.paper,
+                var_p_up: None,
+                var_p_down: None,
+                var_raw_score: None,
+                si_active_count: None,
                 ..StatusSnapshot::default()
             },
             log_buffer: RecentLogBuffer::new(20),

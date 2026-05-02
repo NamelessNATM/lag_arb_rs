@@ -1,3 +1,41 @@
+## [2026-05-02] — VAR combiner + Separation Index (Formula 5 + 6)
+
+**Type:** Strategy / Instrumentation  
+**File(s):** `src/feeds/binance_var_si.rs` (new), `src/feeds/mod.rs`, `src/status.rs`, `src/strategy.rs`, `src/tui.rs`, `Cargo.toml`
+
+### What changed
+
+Added `BinanceVarSiFeed` implementing **Formula 6 (Separation Index)** and **Formula 5 (VARX-Ridge combiner)** with continuous live prediction.
+
+**Formula 6 — SI:** On every closed 5m kline, recomputes SI scores for all 20 technical features (SMA, BB, CCI, CMF, ROC × lookbacks [12, 24, 96, 480]) against a rolling 2016-bar labelled history using `SI = (Median_+ − Median_−) / (P84_− − Median_−)`. Features with SI > 0.15 are retained as exogenous regressors.
+
+**Formula 5 — VAR:** Maintains a 288-row (24h) rolling window of aligned feature vectors `[direction, OFI, VPIN, κ, Hawkes-n, Markov-prior, SI-active features]`. On every kline close, refits a Ridge-regularised (λ=0.01) VAR(1) via nalgebra LU decomposition and caches `β` coefficients. **On every atomic signal update** (OFI bucket, VPIN bucket, Hawkes re-fit, Markov snap), immediately re-runs inference against the cached `β` with fresh live values and emits a new `VarSiSnapshot { p_up, p_down, raw_score, n_obs, active_si_count }`. Prediction is therefore **continuous** — the `p_up` / `p_down` signal is at most one OFI event stale (~100ms), not 5 minutes stale.
+
+Startup REST backfill seeds 2016 bars (7 days) so the 60-row VAR minimum is met immediately; no cold-start delay. `var_p_up`, `var_p_down`, `var_raw_score`, `si_active_count` added to `StatusSnapshot`. TUI algo-gates line extended with `VAR {p_up}/{p_down} SI:{n_active}`.
+
+### Why
+
+Atomic signals individually deliver ~53–58% directional accuracy. The VAR model captures cross-signal autocorrelations no single signal can see. The SI filter prevents overfitting by discarding technical features with no genuine class separability. Continuous prediction (rather than once-per-kline) ensures the signal is live-current when the execution gate evaluates it on each spot tick.
+
+### Capital-scaled buy cap preserved
+
+`max_buys_per_market = 1 + sqrt(available / safety_factor)` is unchanged. Multiple fills per 5m window compound correctly as the VAR signal fires on each atomic update.
+
+### Result
+
+`cargo build --all-targets` clean. Feed not yet wired from bot entry point; all TUI fields show `—` until the strategy-wiring thread.
+
+### Planned (next thread — strategy replacement; not implemented here)
+
+- Remove drift signal — delete `drift_bps` gate, `DriftOutOfRange`, `DriftZero`, `BucketMismatch` gate failures, and the Gaussian fair price model (`fair_price_up`, `fair_price_down`, `BTC_5M_PARAMS`).
+- Wire VAR into `eval_signal` — `p_favored` from `VarSiSnapshot` replaces drift sign as the direction selector; `Side::Up` when `p_up > p_down`, `Side::Down` when `p_down > p_up`.
+- Kelly threshold gate — replace static ask ceiling with `kelly_f = (b × p_favored − (1 − p_favored)) / b` where `b = (1 − ask) / ask`; trade only when `kelly_f > KELLY_MIN_EDGE` (equivalent to dynamic `max_ask = p_favored − EDGE_FLOOR`).
+- Orderbook liquidity pre-check gate — before submitting FAK, verify `depth_at_ask_for_favored_side >= 5 shares` from `current_orderbook`; skip and log `LiquidityGate` if not met (addresses high FAK kill rate from stale/empty book levels).
+- Remove first-minute block — set `TAU_MIN = 1s`; bot trades from market open to last second.
+- Capital-scaled buy cap — `max_buys_per_market` formula kept exactly as-is (`1 + sqrt(budget)`); multiple fills per window compound against the VAR signal.
+
+---
+
 ## [2026-05-02] — Markov transition matrix feed (Formula 4)
 
 **Type:** Strategy / Instrumentation  
@@ -25,7 +63,7 @@ as an O(1) array read at signal time.
 ### Result
 
 `cargo build --all-targets` clean. Feed not yet started from bot entry point; TUI
-fields show `—/—` until wiring thread. Next: Formula 5 (VAR combiner + SI).
+fields show `—/—` until wiring thread. VAR+SI feed: see Formula 5 + 6 entry above; next: bot/strategy wiring.
 
 ---
 
@@ -56,7 +94,7 @@ at signal time.
 ### Result
 
 `cargo build` clean. Feed not yet started from bot; TUI fields show `—` until wiring thread.
-Next: Formula 5 (VAR combiner + SI).
+VAR+SI feed: see Formula 5 + 6 entry; next: bot/strategy wiring.
 
 ---
 

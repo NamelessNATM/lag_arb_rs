@@ -53,6 +53,10 @@ pub struct StatusSnapshot {
     pub kappa_delta: Option<f64>,    // κ trend: negative = falling κ = breakout signal
     pub markov_p_up: Option<f64>,    // Markov prior: P(next candle UP) from current state
     pub markov_p_down: Option<f64>,  // Markov prior: P(next candle DOWN) from current state
+    pub var_p_up: Option<f64>,
+    pub var_p_down: Option<f64>,
+    pub var_raw_score: Option<f64>,
+    pub si_active_count: Option<usize>,
     pub fair_price: Option<f64>,
     pub fair_edge: Option<f64>,
     /// Approximate expected profit per \$1 of premium at the favored ask: `(fair - ask) / ask`.
@@ -132,6 +136,10 @@ impl Default for StatusSnapshot {
             kappa_delta: None,
             markov_p_up: None,
             markov_p_down: None,
+            var_p_up: None,
+            var_p_down: None,
+            var_raw_score: None,
+            si_active_count: None,
             fair_price: None,
             fair_edge: None,
             ev_per_usd_staked: None,
