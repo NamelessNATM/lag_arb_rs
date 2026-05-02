@@ -52,6 +52,19 @@ impl Clock for ManualClock {
     }
 }
 
+/// True when two condition id strings refer to the same on-chain id (optional `0x`, case-insensitive).
+fn condition_ids_equivalent(a: &str, b: &str) -> bool {
+    fn norm_hex(s: &str) -> String {
+        let t = s.trim();
+        let t = t
+            .strip_prefix("0x")
+            .or_else(|| t.strip_prefix("0X"))
+            .unwrap_or(t);
+        t.to_ascii_lowercase()
+    }
+    norm_hex(a) == norm_hex(b)
+}
+
 /// Explicit redemption lifecycle for resolved winning positions:
 /// HELD → PENDING_REDEMPTION (timer) → REDEEMED.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -393,11 +406,11 @@ impl InventoryTracker {
         &mut self,
         condition_id: &str,
     ) -> Result<bool, InventoryError> {
-        if let Some(pos) = self
-            .pending_redemptions
-            .iter()
-            .position(|r| r.condition_id.as_deref() == Some(condition_id))
-        {
+        if let Some(pos) = self.pending_redemptions.iter().position(|r| {
+            r.condition_id
+                .as_deref()
+                .is_some_and(|stored| condition_ids_equivalent(stored, condition_id))
+        }) {
             let v = self.pending_redemptions[pos].value_pusd;
             let basis = self.pending_redemptions[pos].basis_pusd;
             self.complete_redemption(v, basis)?;
@@ -496,5 +509,18 @@ impl InventoryTracker {
             return Err(InventoryError::KillSwitch { free, pending });
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod condition_id_equiv_tests {
+    use super::condition_ids_equivalent;
+
+    #[test]
+    fn matches_optional_0x_and_mixed_case() {
+        assert!(condition_ids_equivalent(
+            "0xAbCdEf0123456789abcdef0123456789abcdef0123456789abcdef0123456789",
+            "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789"
+        ));
     }
 }

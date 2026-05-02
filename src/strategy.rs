@@ -4,7 +4,6 @@
 //! to ingest Binance + Polymarket books and emit BUY-only intents.
 
 use std::collections::{HashMap, HashSet};
-use std::io::{ErrorKind, Write};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use std::path::PathBuf;
@@ -41,7 +40,7 @@ const WINDOW_SEC: i64 = 300;
 const TRADABLE_HEAD_SEC: i64 = 60;
 /// Latest (largest) τ allowed for trading; τ is seconds remaining until end.
 const TAU_MAX_S: i64 = WINDOW_SEC - TRADABLE_HEAD_SEC;
-const TRADABLE_SPAN_SEC: f64 = (WINDOW_SEC - TRADABLE_HEAD_SEC) as f64;
+const TRADABLE_SPAN_SEC: f64 = 780.0;
 const DRIFT_MIN_BPS: f64 = 0.0;
 const DRIFT_MAX_BPS: f64 = f64::INFINITY;
 const PRICE_CEILING: f64 = 0.49;
@@ -52,25 +51,14 @@ const FOLLOW_ON_BUY_PUSD: f64 = 2.50;
 const MIN_TARGET_NET_SHARES: f64 = 5.0;
 /// Absolute hard ceiling on notional per fill (additional balance-aware cap applies too).
 const MAX_NOTIONAL_PER_TRADE_PUSD: f64 = 40.0;
-const REDEMPTION_DELAY: std::time::Duration = std::time::Duration::from_secs(3);
+const REDEMPTION_DELAY_PAPER: Duration = Duration::from_secs(3);
+const REDEMPTION_DELAY_LIVE: Duration = Duration::from_secs(600); // 10 min fallback
 
-/// Launcher IPC: lines matching this prefix are kept on disk for `poll_redeemer_confirmations`
-/// (see `sync_status` drain) and are not duplicated into the TUI event buffer.
-const LAUNCHER_INJECT_PATH: &str = "state/launcher_inject.txt";
-const REDEEMER_STATE_CONFIRMED_PREFIX: &str = "[REDEEMER] STATE_CONFIRMED for ";
-
-fn line_is_redeemer_state_confirmed(line: &str) -> bool {
-    line.trim_end()
-        .strip_prefix(REDEEMER_STATE_CONFIRMED_PREFIX)
-        .is_some()
-}
-
-/// Returns the `condition_id` when the line is a well-formed STATE_CONFIRMED marker.
-fn redeemer_state_confirmed_condition_id(line: &str) -> Option<&str> {
-    let line = line.trim_end();
-    let rest = line.strip_prefix(REDEEMER_STATE_CONFIRMED_PREFIX)?;
-    let id = rest.trim();
-    (!id.is_empty()).then_some(id)
+/// Paths under `state/` must match `src/bin/launcher.rs` `repo_root()` (same crate `CARGO_MANIFEST_DIR`),
+/// not process cwd — otherwise the bot reads a different `launcher_inject.txt` than the launcher writes.
+#[inline]
+fn workspace_state_path(rel: &str) -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(rel)
 }
 
 const BTC_5M_PARAMS: FairPriceParams = FairPriceParams {
@@ -163,6 +151,7 @@ struct GammaResolutionNotice {
     gamma_side_opt: Option<Side>,
     resolved_via: ResolvedVia,
     note: String,
+    condition_id: Option<String>,
 }
 
 impl TradingStats {
@@ -726,48 +715,31 @@ impl LagArbStrategy {
                 Side::Down
             };
             let clock = SystemClock;
+            let cid_opt = self.slug_condition_ids.get(&slug).cloned();
+            let delay = if self.cfg.paper {
+                REDEMPTION_DELAY_PAPER
+            } else {
+                REDEMPTION_DELAY_LIVE
+            };
             let summary = self
                 .inv
                 .mark_market_resolved(
                     &slug,
                     resolved,
                     &clock,
-                    REDEMPTION_DELAY,
-                    None,
+                    delay,
+                    cid_opt.clone(),
                     None,
                 )
                 .map_err(|e| StrategyError::ExecutionFailed(e.to_string()))?;
             self.apply_resolution_summary(summary);
 
-            if !self.cfg.paper && summary.resolved_winner_lots > 0 {
-                match self.slug_condition_ids.get(&slug) {
-                    Some(cid) => {
-                        let line = format!("{cid},false\n");
-                        match std::fs::OpenOptions::new()
-                            .append(true)
-                            .create(true)
-                            .open("state/redeem_queue.txt")
-                        {
-                            Ok(mut f) => {
-                                if let Err(e) = f.write_all(line.as_bytes()) {
-                                    self.push_event(format!("[REDEEMER] ERROR: queue write failed for {}: {}", slug, e));
-                                } else {
-                                    self.push_event(format!("[REDEEMER] Queued condition_id={} for slug={}", cid, slug));
-                                }
-                            }
-                            Err(e) => {
-                                self.push_event(format!("[REDEEMER] ERROR: could not open redeem_queue.txt: {}", e));
-                            }
-                        }
-                    }
-                    None => {
-                        self.push_event(format!(
-                            "[REDEEMER] WARN: no condition_id cached for slug={} — redeemer not triggered, redeem manually",
-                            slug
-                        ));
-                    }
-                }
-            }
+            let condition_id_for_poll =
+                if self.cfg.paper || summary.resolved_winner_lots == 0 {
+                    None
+                } else {
+                    cid_opt.clone()
+                };
 
             if let Some(ref mut audit) = self.resolution_audit {
                 audit.log_row_best_effort(&ResolutionAuditRow {
@@ -783,7 +755,13 @@ impl LagArbStrategy {
 
             let gamma = self.market_manager.gamma_client();
             let tx = self.gamma_resolution_tx.clone();
-            Self::spawn_gamma_confirmation_poll(gamma, slug.clone(), resolved, tx);
+            Self::spawn_gamma_confirmation_poll(
+                gamma,
+                slug.clone(),
+                resolved,
+                condition_id_for_poll,
+                tx,
+            );
 
             self.paper_book_meta_cache.remove(&slug);
             self.mark_paper_dirty();
@@ -798,61 +776,68 @@ impl LagArbStrategy {
         gamma: crate::polymarket::GammaClient,
         slug: String,
         provisional: Side,
+        condition_id: Option<String>,
         tx: tokio::sync::mpsc::UnboundedSender<GammaResolutionNotice>,
     ) {
         tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_secs(30)).await;
-            let polled = gamma.get_market_by_slug(&slug).await;
-            let notice = match polled {
-                Ok(Some(m)) => {
-                    let gamma_lbl = crate::polymarket::try_resolved_up_down(&m);
-                    let gamma_side_opt = gamma_lbl.and_then(|s| match s {
-                        "Up" => Some(Side::Up),
-                        "Down" => Some(Side::Down),
-                        _ => None,
-                    });
-                    let (resolved_via, note) = match gamma_side_opt {
-                        None => (
-                            ResolvedVia::ProvisionalKline,
-                            "Gamma outcome not decisive at confirmation poll (still settling)."
-                                .to_string(),
-                        ),
-                        Some(g) if g == provisional => (
-                            ResolvedVia::ConfirmedGamma,
-                            "Gamma agrees with provisional Binance kline settlement.".to_string(),
-                        ),
-                        Some(g) => {
-                            // TODO: If we ever observe Gamma disagreeing with kline >0.1% of the time, revisit this and consider Gamma-only with delayed crediting.
-                            (
-                                ResolvedVia::CorrectedGamma,
-                                format!(
-                                    "DISCREPANCY: provisional={provisional:?} gamma oracle={g:?} — automated inventory reversal not implemented; reconcile manually."
-                                ),
-                            )
+            const MAX_ATTEMPTS: u32 = 20;
+            let mut logged_errors = HashSet::<String>::new();
+            for _ in 0..MAX_ATTEMPTS {
+                tokio::time::sleep(Duration::from_secs(30)).await;
+                let polled = gamma.get_market_by_slug(&slug).await;
+                match polled {
+                    Ok(Some(m)) => {
+                        let gamma_lbl = crate::polymarket::try_resolved_up_down(&m);
+                        let gamma_side_opt = gamma_lbl.and_then(|s| match s {
+                            "Up" => Some(Side::Up),
+                            "Down" => Some(Side::Down),
+                            _ => None,
+                        });
+                        if let Some(g) = gamma_side_opt {
+                            let (resolved_via, note) = if g == provisional {
+                                (
+                                    ResolvedVia::ConfirmedGamma,
+                                    "Gamma agrees with provisional Binance kline settlement."
+                                        .to_string(),
+                                )
+                            } else {
+                                // TODO: If we ever observe Gamma disagreeing with kline >0.1% of the time, revisit this and consider Gamma-only with delayed crediting.
+                                (
+                                    ResolvedVia::CorrectedGamma,
+                                    format!(
+                                        "DISCREPANCY: provisional={provisional:?} gamma oracle={g:?} — automated inventory reversal not implemented; reconcile manually."
+                                    ),
+                                )
+                            };
+                            let notice = GammaResolutionNotice {
+                                slug,
+                                provisional,
+                                gamma_side_opt: Some(g),
+                                resolved_via,
+                                note,
+                                condition_id,
+                            };
+                            let _ = tx.send(notice);
+                            return;
                         }
-                    };
-                    GammaResolutionNotice {
-                        slug,
-                        provisional,
-                        gamma_side_opt,
-                        resolved_via,
-                        note,
+                    }
+                    Ok(None) => {}
+                    Err(e) => {
+                        let s = e.to_string();
+                        if logged_errors.insert(s.clone()) {
+                            eprintln!("[GAMMA-POLL] slug={slug} err={s}");
+                        }
                     }
                 }
-                Ok(None) => GammaResolutionNotice {
-                    slug,
-                    provisional,
-                    gamma_side_opt: None,
-                    resolved_via: ResolvedVia::ProvisionalKline,
-                    note: "Gamma GET returned 404 at confirmation poll.".to_string(),
-                },
-                Err(e) => GammaResolutionNotice {
-                    slug,
-                    provisional,
-                    gamma_side_opt: None,
-                    resolved_via: ResolvedVia::ProvisionalKline,
-                    note: format!("Gamma confirmation poll error: {e}"),
-                },
+            }
+            let notice = GammaResolutionNotice {
+                slug,
+                provisional,
+                gamma_side_opt: None,
+                resolved_via: ResolvedVia::ProvisionalKline,
+                note: "Gamma timed out after 20 polls (~10 min) — triggering on provisional kline result"
+                    .to_string(),
+                condition_id,
             };
             let _ = tx.send(notice);
         });
@@ -884,6 +869,25 @@ impl LagArbStrategy {
             note.gamma_side_opt,
             note.note
         ));
+        if !self.cfg.paper {
+            if let Some(cid) = &note.condition_id {
+                let credited = self
+                    .inv
+                    .complete_redemption_by_condition_id(cid)
+                    .unwrap_or(false);
+                if credited {
+                    let sf = safety_factor_from_env();
+                    let available = self.inv.available();
+                    self.max_buys_in_market = max_buys_per_market(available, sf);
+                    self.push_event(format!(
+                        "[BALANCE+] Redemption credited (gamma). Free=${:.2} Cap={}",
+                        self.inv.free_balance(),
+                        self.max_buys_in_market
+                    ));
+                    self.mark_paper_dirty();
+                }
+            }
+        }
         self.sync_status(None).await;
         Ok(())
     }
@@ -915,13 +919,9 @@ impl LagArbStrategy {
         self.cache_condition_id_for_current_market().await;
 
         let mut vol_interval = tokio::time::interval(Duration::from_secs(60 * 60));
-        let mut redeemer_poll_interval = tokio::time::interval(Duration::from_secs(10));
 
         loop {
             tokio::select! {
-                _ = redeemer_poll_interval.tick(), if !self.cfg.paper => {
-                    self.poll_redeemer_confirmations().await?;
-                }
                 _ = vol_interval.tick(), if self.cfg.coin.eq_ignore_ascii_case("BTC") => {
                     self.telemetry_check_btc_realized_vol_24h().await;
                 }
@@ -1143,8 +1143,7 @@ impl LagArbStrategy {
     }
 
     async fn try_trade(&mut self) -> Result<(), StrategyError> {
-    // Tick redemption state machine (paper mode).
-    if self.cfg.paper {
+        // Tick redemption state machine (time-based; paper and live).
         let clock = SystemClock;
         let redeemed = self
             .inv
@@ -1155,7 +1154,6 @@ impl LagArbStrategy {
             // Irreversible free-balance change: flush immediately.
             let _ = self.flush_paper_now_best_effort();
         }
-    }
 
         let Some(spot) = self.last_spot else {
             return Ok(());
@@ -1826,30 +1824,6 @@ impl LagArbStrategy {
         self.emit_status_udp();
     }
 
-    async fn poll_redeemer_confirmations(&mut self) -> Result<(), StrategyError> {
-        let contents = match std::fs::read_to_string(LAUNCHER_INJECT_PATH) {
-            Ok(c) => c,
-            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
-            Err(e) => return Err(StrategyError::ExecutionFailed(e.to_string())),
-        };
-        for line in contents.lines() {
-            let Some(condition_id) = redeemer_state_confirmed_condition_id(line) else {
-                continue;
-            };
-            match self.inv.complete_redemption_by_condition_id(condition_id) {
-                Ok(true) => {
-                    self.push_event(
-                        "[REDEEMER] Winnings redeemed on-chain, bankroll updated".to_string(),
-                    );
-                    self.sync_status(None).await;
-                }
-                Ok(false) => {}
-                Err(e) => return Err(StrategyError::ExecutionFailed(e.to_string())),
-            }
-        }
-        Ok(())
-    }
-
     async fn sync_status(&mut self, _current_price: Option<f64>) {
         let snap: &mut StatusSnapshot = &mut self.status;
 
@@ -2024,25 +1998,15 @@ impl LagArbStrategy {
         snap.recent_events = self.log_buffer.snapshot();
 
         // Drain launcher-injected TUI events (file-based IPC; fast no-op if file absent).
-        // STATE_CONFIRMED lines stay in the file (rewritten) for `poll_redeemer_confirmations`
-        // and are not pushed to the TUI (avoids repeating on every book tick).
-        if let Ok(contents) = std::fs::read_to_string(LAUNCHER_INJECT_PATH) {
+        let inject_path = workspace_state_path("state/launcher_inject.txt");
+        if let Ok(contents) = std::fs::read_to_string(&inject_path) {
             if !contents.is_empty() {
-                let mut kept: Vec<String> = Vec::new();
                 for line in contents.lines() {
-                    if line_is_redeemer_state_confirmed(line) {
-                        kept.push(line.to_string());
-                    } else if !line.is_empty() {
+                    if !line.is_empty() {
                         snap.recent_events.push(line.to_string());
                     }
                 }
-                let _ = if kept.is_empty() {
-                    std::fs::write(LAUNCHER_INJECT_PATH, b"")
-                } else {
-                    let mut out = kept.join("\n");
-                    out.push('\n');
-                    std::fs::write(LAUNCHER_INJECT_PATH, out)
-                };
+                let _ = std::fs::write(&inject_path, b"");
                 // Cap to avoid unbounded growth.
                 while snap.recent_events.len() > 50 {
                     snap.recent_events.remove(0);
@@ -2323,7 +2287,7 @@ fn ahead_count(elapsed_s: f64, buy_count: u32, max_buys: u32) -> u32 {
     if max_buys == 0 {
         return 0;
     }
-    let slot_len = TRADABLE_SPAN_SEC / max_buys as f64; // 240s tradable window: 300s market minus 60s blocked at open
+    let slot_len = TRADABLE_SPAN_SEC / max_buys as f64; // 780s pacing span (see TRADABLE_SPAN_SEC)
     if !(slot_len.is_finite() && slot_len > 0.0) {
         return 0;
     }
@@ -2424,7 +2388,7 @@ impl Phase4PaperEngine {
         };
         let _ = self
             .inv
-            .mark_market_resolved(old_slug, resolved, clock, REDEMPTION_DELAY, None, None)?;
+            .mark_market_resolved(old_slug, resolved, clock, REDEMPTION_DELAY_PAPER, None, None)?;
 
         self.last_favored_side = None;
         self.last_fp_up = None;
@@ -3037,7 +3001,7 @@ mod gating_tests {
 
     #[test]
     fn dynamic_r_boost_resets_when_slot_advances() {
-        // cap=10 -> tradable span=240s -> slot=24s; with buy_count=1 this is evaluating trade #2.
+        // cap=10 -> pacing span=780s -> slot=78s; with buy_count=1 this is evaluating trade #2.
         let g = EdgeGateParams {
             edge_floor: 0.01,
             pace_slope: 0.0,
@@ -3047,10 +3011,10 @@ mod gating_tests {
             max_buys: 10,
         };
         // After the 60s head block, elapsed_tradable is (WINDOW - tau - 60).
-        // tau=230 => elapsed_tradable=10s (first slot), trade #2 is ahead (allowed=1).
+        // tau=230 => elapsed=10s (first 78s slot), trade #2 is ahead (allowed=1).
         let req_first_slot = required_edge(230, g);
-        // tau=210 => elapsed_tradable=30s (second slot), trade #2 becomes on-schedule (allowed advances).
-        let req_second_slot = required_edge(210, g);
+        // tau=160 => elapsed=80s (second slot), trade #2 becomes on-schedule (allowed advances).
+        let req_second_slot = required_edge(160, g);
         assert!(
             req_first_slot > req_second_slot,
             "expected within-slot pressure to relax after slot advance: first={req_first_slot} second={req_second_slot}"

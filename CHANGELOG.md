@@ -1,3 +1,39 @@
+## [2026-05-02] — Remove redeemer pipeline; restore time-based redemption for live mode
+
+**Type:** Robustness
+**File(s):** `src/strategy.rs`
+
+### What changed
+
+Removed the entire redeemer pipeline: `redeem_queue.txt` writes,
+`poll_redeemer_confirmations`, `REDEEMER_STATE_CONFIRMED_PREFIX` helpers, and the
+`STATE_CONFIRMED` retention logic in `sync_status`. Made `tick_redemptions` run
+unconditionally in both paper and live mode (previously paper-only). Split
+`REDEMPTION_DELAY` into `REDEMPTION_DELAY_PAPER` (3s) and `REDEMPTION_DELAY_LIVE`
+(10 min fallback). Added immediate credit path in `handle_gamma_resolution_note`:
+when Gamma returns a decisive result in live mode, `complete_redemption_by_condition_id`
+fires immediately, `free_pusd` recovers, `max_buys_in_market` is recomputed, and
+`[BALANCE+]` is logged to TUI RECENT EVENTS.
+
+### Why
+
+Polymarket auto-redeems winning CTF positions on-chain — no external redeemer
+call is needed. The redeemer pipeline was never successfully triggered in live
+mode (`redeem_queue.txt` always empty after the gate-on-gamma change), causing
+`free_pusd` to decline permanently as winnings accumulated in
+`winning_value_pending_redemption_pusd` with no path back to spendable. The
+Gamma confirmation already arrives 1–5 minutes after kline close and is the
+correct trigger for crediting winnings back to the spendable balance.
+
+### Result
+
+Pending live validation on next winning resolution. Expected: Gamma confirm
+event followed immediately by `[BALANCE+]` event in TUI RECENT EVENTS within
+1–5 minutes of kline close. `free_pusd` recovers to match bankroll after each
+win. 10-minute `tick_redemptions` fallback fires if Gamma is non-decisive.
+
+---
+
 ## [2026-05-02] — Data schema reference for offline analysis
 
 **Type:** Documentation
