@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::config::Config;
 use crate::pusd_balance::fetch_pusd_balance;
-use crate::execution::{execute_intent, LiveExecMode, OrderIntent};
+use crate::execution::{ExecutionError, OrderIntent};
 use crate::feeds::binance_spot::{
     fetch_binance_kline_rest, fetch_binance_klines_rest, ClosedKline, SpotPriceSnapshot,
 };
@@ -1404,6 +1404,7 @@ impl LagArbStrategy {
                         levels_consumed: None,
                         size_shares: 0.0,
                         latency_submit_to_ack_ms: None,
+                        latency_http_rtt_ms: None,
                         response_status: "skipped".to_string(),
                         error_class: ErrorClass::Rejected,
                         error: Some("MISSING_CLOB_MIN_ORDER_SIZE".to_string()),
@@ -1446,6 +1447,7 @@ impl LagArbStrategy {
                 levels_consumed: None,
                 size_shares: 0.0,
                 latency_submit_to_ack_ms: None,
+                latency_http_rtt_ms: None,
                 response_status: "skipped".to_string(),
                 error_class: ErrorClass::Rejected,
                 error: Some(format!(
@@ -1483,6 +1485,7 @@ impl LagArbStrategy {
                     levels_consumed: None,
                     size_shares: 0.0,
                     latency_submit_to_ack_ms: None,
+                    latency_http_rtt_ms: None,
                     response_status: "skipped".to_string(),
                     error_class: ErrorClass::Rejected,
                     error: Some("INVALID_ORDER_MIN_TICK_SIZE".to_string()),
@@ -1541,6 +1544,7 @@ impl LagArbStrategy {
                     levels_consumed: Some(levels_consumed),
                     size_shares: net_shares,
                     latency_submit_to_ack_ms: None,
+                    latency_http_rtt_ms: None,
                     response_status: "skipped".to_string(),
                     error_class: ErrorClass::Rejected,
                     error: Some("LiquidityExhausted".to_string()),
@@ -1565,6 +1569,7 @@ impl LagArbStrategy {
                     levels_consumed: Some(levels_consumed),
                     size_shares: net_shares,
                     latency_submit_to_ack_ms: None,
+                    latency_http_rtt_ms: None,
                     response_status: "skipped".to_string(),
                     error_class: ErrorClass::Rejected,
                     error: Some("share_cap".to_string()),
@@ -1589,6 +1594,7 @@ impl LagArbStrategy {
                     levels_consumed: Some(levels_consumed),
                     size_shares: net_shares,
                     latency_submit_to_ack_ms: None,
+                    latency_http_rtt_ms: None,
                     response_status: "skipped".to_string(),
                     error_class: ErrorClass::Rejected,
                     error: Some("INVALID_ORDER_MIN_SIZE".to_string()),
@@ -1655,6 +1661,7 @@ impl LagArbStrategy {
                 levels_consumed: Some(levels_consumed),
                 size_shares: lot.net_shares,
                 latency_submit_to_ack_ms: Some(0),
+                latency_http_rtt_ms: None,
                 response_status: "paper".to_string(),
                 error_class: ErrorClass::None,
                 error: None,
@@ -1716,6 +1723,7 @@ impl LagArbStrategy {
                 levels_consumed: None,
                 size_shares: shares,
                 latency_submit_to_ack_ms: None,
+                latency_http_rtt_ms: None,
                 response_status: "skipped".to_string(),
                 error_class: ErrorClass::Rejected,
                 error: Some("share_cap".to_string()),
@@ -1728,17 +1736,17 @@ impl LagArbStrategy {
                 "live mode without LiveClob (bug: should have been constructed in main)".to_string(),
             )
         })?;
-        let intent = OrderIntent::TakerBuy {
-            token_id: token_id.to_string(),
-            size_shares: shares,
-            price,
-        };
         let submit_t0 = std::time::Instant::now();
-        let order_id = execute_intent(live_clob.as_ref(), &intent, LiveExecMode::Enabled).await;
+        let post_result = live_clob
+            .post_fak_limit_buy(token_id, price, shares)
+            .await
+            .map_err(ExecutionError::from);
         let ack_ms = submit_t0.elapsed().as_millis() as u64;
 
-        match order_id {
-            Ok(order_id) => {
+        match post_result {
+            Ok((order_id, http_rtt_ms)) => {
+                let latency_http_rtt_ms =
+                    Some(u64::try_from(http_rtt_ms).unwrap_or(u64::MAX));
                 if signal_edge.is_finite() {
                     self.session_edge_capture_sum += signal_edge;
                     self.session_edge_capture_n += 1;
@@ -1778,6 +1786,7 @@ impl LagArbStrategy {
                     levels_consumed: None,
                     size_shares: shares,
                     latency_submit_to_ack_ms: Some(ack_ms),
+                    latency_http_rtt_ms,
                     response_status: "live".to_string(),
                     error_class: ErrorClass::None,
                     error: None,
@@ -1800,6 +1809,7 @@ impl LagArbStrategy {
                     levels_consumed: None,
                     size_shares: shares,
                     latency_submit_to_ack_ms: Some(ack_ms),
+                    latency_http_rtt_ms: None,
                     response_status: "live_err".to_string(),
                     error_class: ErrorClass::Transient,
                     error: Some(e.to_string()),

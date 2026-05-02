@@ -78,6 +78,7 @@ pub struct Phase5OrderRow {
     pub size_shares: f64,
 
     pub latency_submit_to_ack_ms: Option<u64>,
+    pub latency_http_rtt_ms: Option<u64>,
 
     pub response_status: String,
     pub error_class: ErrorClass,
