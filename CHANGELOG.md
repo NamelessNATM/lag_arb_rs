@@ -1,3 +1,36 @@
+## [2026-05-02] — OFI feed + StatusSnapshot/TUI prep
+
+**Type:** Strategy / Instrumentation  
+**File(s):** `src/feeds/binance_ofi.rs` (new), `src/feeds/mod.rs`, `src/status.rs`, `src/tui.rs`
+
+### What changed
+
+Added `BinanceOfiFeed` — a new feed module that subscribes to
+`btcusdt@depth20@100ms` on Binance, computes weighted 5-level OFI per depth event
+using the \(e_n\) BBO-change formula with weights
+[1.0, 0.5, 0.25, 0.125, 0.0625], accumulates into 5-minute UTC-aligned buckets, and
+on bucket close Z-scores against a 12-bucket rolling history (population variance),
+clamping output to ±15. Emits `OfiSnapshot` (`bucket_start_ms`, `ofi_raw`, `ofi_norm`,
+`n_events`) on a broadcast channel. Added `ofi_norm: Option<f64>` to `StatusSnapshot`.
+Updated TUI `render_algo_gates` to display `OFI {norm} | Tau` and label the direction
+gate `OFI[...]`. Feed is not started from `main` or strategy — wiring is a separate
+thread.
+
+### Why
+
+First atomic signal in the microstructure replacement stack. The existing drift
+signal has zero predictive power at 5m (autocorrelation +0.0011). OFI alone delivers
+~53% directional accuracy; it is the primary directional vote that all subsequent
+signals (VPIN, Hawkes, Markov, VAR) gate on.
+
+### Result
+
+`cargo build` clean. Feed compiles and is importable. OFI norm displays as `—` in
+TUI until the feed is started and strategy wiring is complete. Next thread: VPIN
+feed (`aggTrades` + volume buckets).
+
+---
+
 ## [2026-05-02] — Signal stack investigation & forward plan (microstructure replacement)
 
 **Type:** Investigation / Strategy  
