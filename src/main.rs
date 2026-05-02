@@ -7,8 +7,13 @@ use std::time::Duration;
 use anyhow::Result;
 use clap::Parser;
 use tokio::signal;
+use tokio::sync::broadcast;
 
 use lag_arb_rs::bootstrap;
+use lag_arb_rs::feeds::{
+    BinanceHawkesKappaFeed, BinanceMarkovFeed, BinanceOfiFeed, BinanceVarSiFeed, BinanceVpinFeed,
+};
+use lag_arb_rs::feeds::binance_var_si::VarSiSnapshot;
 use lag_arb_rs::config::{Config, ConfigError};
 use lag_arb_rs::polymarket::{ClobClient, LiveClob, MarketDuration};
 use lag_arb_rs::strategy::LagArbStrategy;
@@ -142,6 +147,27 @@ async fn main() -> Result<()> {
 
     let (spot_rx, closed_kline_rx) = bootstrap::spawn_binance_spot_snapshots(&config.coin);
 
+    let var_si_rx = if config.coin.eq_ignore_ascii_case("BTC") {
+        let (ofi_feed, ofi_rx) = BinanceOfiFeed::new();
+        let _ofi_h = ofi_feed.start();
+        let (vpin_feed, vpin_rx) = BinanceVpinFeed::new();
+        let _vpin_h = vpin_feed.start();
+        let (hawkes_feed, hawkes_rx) = BinanceHawkesKappaFeed::new();
+        tokio::spawn(async move { hawkes_feed.run().await });
+        let (markov_feed, markov_rx) = BinanceMarkovFeed::new();
+        tokio::spawn(async move { markov_feed.run().await });
+        let (var_si_feed, var_si_rx) = BinanceVarSiFeed::new();
+        tokio::spawn(var_si_feed.run(ofi_rx, vpin_rx, hawkes_rx, markov_rx));
+        var_si_rx
+    } else {
+        let (dummy_tx, var_si_rx) = broadcast::channel::<VarSiSnapshot>(512);
+        tokio::spawn(async move {
+            let _hold = dummy_tx;
+            std::future::pending::<()>().await;
+        });
+        var_si_rx
+    };
+
     let mut strategy = match LagArbStrategy::new(
         config,
         manager.clone(),
@@ -164,7 +190,7 @@ async fn main() -> Result<()> {
     println!("\nStarting lag-arb strategy. Press Ctrl+C to stop.");
 
     tokio::select! {
-        res = strategy.run() => {
+        res = strategy.run(var_si_rx) => {
             if let Err(e) = res {
                 eprintln!("Strategy exited with error: {}", e);
                 // Phase 4 kill-switch should hard-stop trading; exit non-zero.

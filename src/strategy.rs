@@ -24,7 +24,7 @@ use crate::polymarket::{
     walk_book_for_fak_buy, ClobClient, ClobError, LiveClob, MarketInfo, MarketManager,
     OrderBookResponse, OrderbookLevel, OrderbookSnapshot, UpDownSide,
 };
-use crate::signals::fair_price::{fair_price_down, fair_price_up, FairPriceParams};
+use crate::feeds::binance_var_si::VarSiSnapshot;
 use crate::sizing;
 use crate::status::{RecentLogBuffer, StatusSnapshot};
 use crate::risk::inventory::{
@@ -41,8 +41,8 @@ const TRADABLE_HEAD_SEC: i64 = 60;
 /// Latest (largest) τ allowed for trading; τ is seconds remaining until end.
 const TAU_MAX_S: i64 = WINDOW_SEC - TRADABLE_HEAD_SEC;
 const TRADABLE_SPAN_SEC: f64 = 780.0;
-const DRIFT_MIN_BPS: f64 = 0.0;
-const DRIFT_MAX_BPS: f64 = f64::INFINITY;
+const KELLY_MIN_EDGE: f64 = 0.01;
+const LIQUIDITY_MIN_SHARES: f64 = 5.0;
 const PRICE_CEILING: f64 = 0.49;
 const STATUS_UDP_ADDR: &str = "127.0.0.1:42069";
 
@@ -60,19 +60,6 @@ const REDEMPTION_DELAY_LIVE: Duration = Duration::from_secs(600); // 10 min fall
 fn workspace_state_path(rel: &str) -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(rel)
 }
-
-const BTC_5M_PARAMS: FairPriceParams = FairPriceParams {
-    sigma_bps_per_sqrt_s: 0.581,
-    mu_bps_per_s: 0.0,
-};
-
-#[cfg(test)]
-use static_assertions::const_assert;
-
-#[cfg(test)]
-const_assert!(BTC_5M_PARAMS.sigma_bps_per_sqrt_s == 0.581);
-#[cfg(test)]
-const_assert!(BTC_5M_PARAMS.mu_bps_per_s == 0.0);
 
 #[derive(Debug, Error)]
 pub enum StrategyError {
@@ -188,7 +175,7 @@ pub struct LagArbStrategy {
     session_start_kill_check_pusd: f64,
     session_start_realized_pnl_pusd: f64,
 
-    /// Sum of `eval.edge` (fair − ask) at each successful fill this process (for TUI avg).
+    /// Sum of `eval.kelly_f` at each successful fill this process (for TUI avg).
     session_edge_capture_sum: f64,
     session_edge_capture_n: u32,
 
@@ -228,7 +215,7 @@ pub struct LagArbStrategy {
     last_spot: Option<SpotPriceSnapshot>,
     last_best_ask_up: Option<BestAskSnapshot>,
     last_best_ask_down: Option<BestAskSnapshot>,
-    last_logged_bucket_mismatch: Option<(String, u64)>,
+    last_var_snap: Option<VarSiSnapshot>,
     last_logged_non_tradeable_slug: Option<String>,
     /// Throttle key for cap-blocked event log: `(slug, buy_count, max_buys_in_market)`.
     /// Avoids spamming the recent-events buffer every tick when the cap is reached.
@@ -465,7 +452,7 @@ impl LagArbStrategy {
             last_spot: None,
             last_best_ask_up: None,
             last_best_ask_down: None,
-            last_logged_bucket_mismatch: None,
+            last_var_snap: None,
             last_logged_non_tradeable_slug: None,
             last_logged_cap_block: None,
             status: StatusSnapshot {
@@ -896,7 +883,10 @@ impl LagArbStrategy {
         Ok(())
     }
 
-    pub async fn run(&mut self) -> Result<(), StrategyError> {
+    pub async fn run(
+        &mut self,
+        mut var_si_rx: broadcast::Receiver<VarSiSnapshot>,
+    ) -> Result<(), StrategyError> {
         self.sync_status(None).await;
 
         // Build initial best-ask feed for current market if available.
@@ -978,8 +968,23 @@ impl LagArbStrategy {
                         self.handle_gamma_resolution_note(n).await?;
                     }
                 }
+                r = var_si_rx.recv() => {
+                    match r {
+                        Ok(snap) => {
+                            self.last_var_snap = Some(snap);
+                        }
+                        Err(broadcast::error::RecvError::Closed) => {
+                            eprintln!("[strategy] var_si_rx closed");
+                            break;
+                        }
+                        Err(broadcast::error::RecvError::Lagged(n)) => {
+                            eprintln!("[strategy] var_si_rx lagged {n}");
+                        }
+                    }
+                }
             }
         }
+        Ok(())
     }
 
     pub fn shutdown(&mut self) {
@@ -1178,11 +1183,6 @@ impl LagArbStrategy {
         if tau_s_i64 <= 0 {
             return Ok(());
         }
-        // "First 60 seconds no trades": when τ is still near the full window length,
-        // we are early in the window and should not trade yet.
-        if tau_s_i64 > TAU_MAX_S {
-            return Ok(());
-        }
         let decision_tick_id = self.decision_tick_counter;
         self.decision_tick_counter = self.decision_tick_counter.wrapping_add(1);
 
@@ -1202,12 +1202,10 @@ impl LagArbStrategy {
 
         let eval_res = eval_signal(
             &market.slug,
-            market.slug_timestamp(),
-            &spot,
             self.last_best_ask_up.as_ref(),
             self.last_best_ask_down.as_ref(),
             tau_s_i64,
-            now_ms,
+            self.last_var_snap.as_ref(),
             edge_gate,
         );
 
@@ -1231,17 +1229,6 @@ impl LagArbStrategy {
                         market.slug, BTC_5M_SLUG_PREFIX
                     ));
                     self.last_logged_non_tradeable_slug = Some(market.slug.clone());
-                }
-                return Ok(());
-            }
-            Err(GateFail::BucketMismatch { slug_ts: _, kline_start_ms }) => {
-                let key = (market.slug.clone(), kline_start_ms);
-                if self.last_logged_bucket_mismatch.as_ref() != Some(&key) {
-                    self.push_event(format!(
-                        "Gate: window mismatch (market_slug_ts={:?} spot_kline_start_ms={}); will not trade until aligned",
-                        market.slug_timestamp(), kline_start_ms
-                    ));
-                    self.last_logged_bucket_mismatch = Some(key);
                 }
                 return Ok(());
             }
@@ -1272,7 +1259,7 @@ impl LagArbStrategy {
         let fp = QuoteFingerprint {
             side: eval.favored_side,
             best_ask_cents: round_to_cents(eval.best_ask),
-            fair_cents: round_to_cents(eval.fair_price),
+            fair_cents: round_to_cents(eval.p_favored),
             time_left_bucket_s: time_left_bucket_30s(tau_s_i64),
         };
         // Favored flip: reset per-side fingerprint but keep shared buy_count/cap.
@@ -1299,13 +1286,12 @@ impl LagArbStrategy {
         }
 
         self.push_event(format!(
-            "Signal: favored={:?} drift_bps={:.3} tau_s={} ask={:.4} fair={:.4} edge={:.4} (ref_edge_floor={:.4})",
+            "Signal: favored={:?} tau_s={} ask={:.4} p_favored={:.4} kelly_f={:.4} (ref_edge_floor={:.4})",
             eval.favored_side,
-            spot.drift_bps,
             tau_s_i64,
             eval.best_ask,
-            eval.fair_price,
-            eval.edge,
+            eval.p_favored,
+            eval.kelly_f,
             self.cfg.edge_floor
         ));
 
@@ -1315,7 +1301,7 @@ impl LagArbStrategy {
                 eval.favored_side,
                 &market,
                 eval.best_ask,
-                eval.edge,
+                eval.kelly_f,
             )
             .await
         {
@@ -1491,6 +1477,51 @@ impl LagArbStrategy {
                     response_status: "skipped".to_string(),
                     error_class: ErrorClass::Rejected,
                     error: Some("INVALID_ORDER_MIN_TICK_SIZE".to_string()),
+                });
+                return Ok(None);
+            }
+
+            // Liquidity pre-check: require depth >= LIQUIDITY_MIN_SHARES at the best ask level.
+            let has_liquidity = self
+                .market_manager
+                .current_orderbook(token_id)
+                .map(|snap| {
+                    snap.asks
+                        .first()
+                        .map(|lvl| {
+                            (lvl.price - best_ask).abs() < 1e-4 && lvl.size >= LIQUIDITY_MIN_SHARES
+                        })
+                        .unwrap_or(false)
+                })
+                .unwrap_or(false);
+            if !has_liquidity {
+                self.inv.release(notional);
+                self.mark_paper_dirty();
+                self.push_event(format!(
+                    "LiquidityGate: {} {:?} ask={:.4} — depth <{:.0} shares, skip",
+                    market.slug,
+                    side,
+                    best_ask,
+                    LIQUIDITY_MIN_SHARES,
+                ));
+                self.log_phase5_order_best_effort(Phase5OrderRow {
+                    timestamp_ms: now_ms(),
+                    decision_tick_id,
+                    market_slug: market.slug.clone(),
+                    side: format!("{:?}", side),
+                    order_id: None,
+                    notional_pusd: notional,
+                    submitted_price: price,
+                    expected_fill_price: best_ask,
+                    actual_fill_price: None,
+                    slippage_bps: None,
+                    levels_consumed: None,
+                    size_shares: 0.0,
+                    latency_submit_to_ack_ms: None,
+                    latency_http_rtt_ms: None,
+                    response_status: "skipped".to_string(),
+                    error_class: ErrorClass::Rejected,
+                    error: Some("LiquidityGate".to_string()),
                 });
                 return Ok(None);
             }
@@ -1699,6 +1730,50 @@ impl LagArbStrategy {
         }
 
         // Live: size at touch (inventory still paper-only elsewhere).
+        let has_liquidity = self
+            .market_manager
+            .current_orderbook(token_id)
+            .map(|snap| {
+                snap.asks
+                    .first()
+                    .map(|lvl| {
+                        (lvl.price - best_ask).abs() < 1e-4 && lvl.size >= LIQUIDITY_MIN_SHARES
+                    })
+                    .unwrap_or(false)
+            })
+            .unwrap_or(false);
+        if !has_liquidity {
+            self.inv.release(notional);
+            self.mark_paper_dirty();
+            self.push_event(format!(
+                "LiquidityGate: {} {:?} ask={:.4} — depth <{:.0} shares, skip",
+                market.slug,
+                side,
+                best_ask,
+                LIQUIDITY_MIN_SHARES,
+            ));
+            self.log_phase5_order_best_effort(Phase5OrderRow {
+                timestamp_ms: now_ms(),
+                decision_tick_id,
+                market_slug: market.slug.clone(),
+                side: format!("{:?}", side),
+                order_id: None,
+                notional_pusd: notional,
+                submitted_price: price,
+                expected_fill_price: best_ask,
+                actual_fill_price: None,
+                slippage_bps: None,
+                levels_consumed: None,
+                size_shares: 0.0,
+                latency_submit_to_ack_ms: None,
+                latency_http_rtt_ms: None,
+                response_status: "skipped".to_string(),
+                error_class: ErrorClass::Rejected,
+                error: Some("LiquidityGate".to_string()),
+            });
+            return Ok(None);
+        }
+
         let (shares, _fee_shares) = sizing::collateral_to_shares(notional, price);
         if shares <= 0.0 {
             self.inv.release(notional);
@@ -1884,7 +1959,7 @@ impl LagArbStrategy {
         snap.fair_price = None;
         snap.fair_edge = None;
         snap.gate_fail_reason = None;
-        if let (Some(m), Some(s)) = (market.as_ref(), spot) {
+        if let Some(m) = market.as_ref() {
             let tau_s_i64 = snap.time_left_s.unwrap_or(-1);
             let slug_for_eval = Some(m.slug.as_str()).or_else(|| match &self.state {
                 BotState::ActiveMarket { slug } => Some(slug.as_str()),
@@ -1903,17 +1978,15 @@ impl LagArbStrategy {
             };
             match eval_signal(
                 &m.slug,
-                m.slug_timestamp(),
-                s,
                 up,
                 down,
                 tau_s_i64,
-                now,
+                self.last_var_snap.as_ref(),
                 edge_gate,
             ) {
                 Ok(ev) => {
-                    snap.fair_price = Some(ev.fair_price);
-                    snap.fair_edge = Some(ev.edge);
+                    snap.fair_price = Some(ev.p_favored);
+                    snap.fair_edge = Some(ev.kelly_f);
                 }
                 Err(fail) => {
                     snap.gate_fail_reason = Some(format!("{:?}", fail));
@@ -1922,20 +1995,25 @@ impl LagArbStrategy {
         }
 
         // Gate booleans (coarse; align with Phase 5 tick CSV booleans).
-        let d = snap.drift_bps_raw.unwrap_or(f64::NAN);
-        let abs_d = d.abs();
-        snap.drift_ok =
-            d.is_finite() && d != 0.0 && abs_d >= DRIFT_MIN_BPS && abs_d <= DRIFT_MAX_BPS;
+        snap.drift_ok = self
+            .last_var_snap
+            .as_ref()
+            .map(|v| v.n_obs >= 60)
+            .unwrap_or(false);
         let tau_s_i64 = snap.time_left_s.unwrap_or(-1);
-        snap.time_ok = (tau_s_i64 > 0) && (tau_s_i64 <= TAU_MAX_S);
+        snap.time_ok = tau_s_i64 > 0;
 
-        // Display-side favored-side selection: drift sign picks side; fall back to Up
-        // when drift is unknown/zero so the TUI shows something sensible.
-        let display_favored = if d.is_finite() && d < 0.0 {
-            Side::Down
-        } else {
-            Side::Up
-        };
+        let display_favored = self
+            .last_var_snap
+            .as_ref()
+            .map(|v| {
+                if v.p_down > v.p_up {
+                    Side::Down
+                } else {
+                    Side::Up
+                }
+            })
+            .unwrap_or(Side::Up);
         let favored_ask = match display_favored {
             Side::Up => snap.up_ask,
             Side::Down => snap.down_ask,
@@ -2144,21 +2222,27 @@ impl LagArbStrategy {
         let spot_age_ms = Some(now_ms.saturating_sub(spot.observed_at_ms));
 
         let d = spot.drift_bps;
-        let abs_d = d.abs();
-        let drift_ok = d.is_finite() && d != 0.0 && abs_d >= DRIFT_MIN_BPS && abs_d <= DRIFT_MAX_BPS;
-        let time_ok = (tau_s_i64 > 0) && (tau_s_i64 <= TAU_MAX_S);
+        let drift_ok = self
+            .last_var_snap
+            .as_ref()
+            .map(|v| v.n_obs >= 60)
+            .unwrap_or(false);
+        let time_ok = tau_s_i64 > 0;
 
-        // Favored side for display gates: prefer eval result when available; otherwise
-        // infer from drift sign so cap-blocked / pre-eval rows still log the right side.
+        // Favored side for display gates: prefer eval result when available; otherwise VAR snapshot.
         let display_favored: Side = match eval {
             Some(e) => e.favored_side,
-            None => {
-                if d.is_finite() && d < 0.0 {
-                    Side::Down
-                } else {
-                    Side::Up
-                }
-            }
+            None => self
+                .last_var_snap
+                .as_ref()
+                .map(|v| {
+                    if v.p_down > v.p_up {
+                        Side::Down
+                    } else {
+                        Side::Up
+                    }
+                })
+                .unwrap_or(Side::Up),
         };
         let favored_ask_price = match display_favored {
             Side::Up => up_ask,
@@ -2174,7 +2258,7 @@ impl LagArbStrategy {
         let favored_side = format!("{:?}", display_favored);
 
         let (best_ask, fair_price, fair_edge) = match eval {
-            Some(e) => (Some(e.best_ask), Some(e.fair_price), Some(e.edge)),
+            Some(e) => (Some(e.best_ask), Some(e.p_favored), Some(e.kelly_f)),
             None => (None, None, None),
         };
 
@@ -2414,14 +2498,12 @@ impl Phase4PaperEngine {
     pub fn on_tick(
         &mut self,
         market_slug: &str,
-        market_slug_ts: Option<i64>,
-        spot: &SpotPriceSnapshot,
         best_ask_up: Option<&BestAskSnapshot>,
         best_ask_down: Option<&BestAskSnapshot>,
         ask_levels_up: &[OrderbookLevel],
         ask_levels_down: &[OrderbookLevel],
         tau_s_i64: i64,
-        now_ms: u64,
+        var_snap: Option<&VarSiSnapshot>,
         clock: &dyn Clock,
     ) -> Result<bool, InventoryError> {
         let _ = self.inv.tick_redemptions(clock)?;
@@ -2443,12 +2525,10 @@ impl Phase4PaperEngine {
         };
         let eval = match eval_signal(
             market_slug,
-            market_slug_ts,
-            spot,
             best_ask_up,
             best_ask_down,
             tau_s_i64,
-            now_ms,
+            var_snap,
             edge_gate,
         ) {
             Ok(v) => v,
@@ -2458,7 +2538,7 @@ impl Phase4PaperEngine {
         let fp = QuoteFingerprint {
             side: eval.favored_side,
             best_ask_cents: round_to_cents(eval.best_ask),
-            fair_cents: round_to_cents(eval.fair_price),
+            fair_cents: round_to_cents(eval.p_favored),
             time_left_bucket_s: time_left_bucket_30s(tau_s_i64),
         };
 
@@ -2543,63 +2623,51 @@ impl Phase4PaperEngine {
 enum GateFail {
     NonTradeableSlug,
     AskMissing,
-    DriftOutOfRange,
-    DriftZero,
     TauOutOfRange,
-    AskCeiling,
-    BucketMismatch { slug_ts: i64, kline_start_ms: u64 },
-    FairNone,
-    EdgeTooSmall,
+    VarMissing,
+    VarTooFewObs,
+    KellyBelowMin,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct SignalEval {
     favored_side: Side,
     best_ask: f64,
-    fair_price: f64,
-    edge: f64,
+    p_favored: f64,
+    kelly_f: f64,
 }
 
 fn eval_signal(
     market_slug: &str,
-    market_slug_ts: Option<i64>,
-    spot: &SpotPriceSnapshot,
     best_ask_up: Option<&BestAskSnapshot>,
     best_ask_down: Option<&BestAskSnapshot>,
     tau_s_i64: i64,
-    _now_ms: u64,
-    edge_gate: EdgeGateParams,
+    var_snap: Option<&VarSiSnapshot>,
+    _edge_gate: EdgeGateParams,
 ) -> Result<SignalEval, GateFail> {
     if !market_slug.starts_with(BTC_5M_SLUG_PREFIX) {
         return Err(GateFail::NonTradeableSlug);
     }
 
-    if let Some(slug_ts) = market_slug_ts {
-        let kline_ts = (spot.kline_start_ms / 1000) as i64;
-        if kline_ts != slug_ts {
-            return Err(GateFail::BucketMismatch {
-                slug_ts,
-                kline_start_ms: spot.kline_start_ms,
-            });
-        }
-    }
-
-    if !(tau_s_i64 > 0 && tau_s_i64 <= TAU_MAX_S) {
+    if tau_s_i64 < 1 {
         return Err(GateFail::TauOutOfRange);
     }
-    let tau_s = tau_s_i64 as f64;
 
-    // Drift magnitude gate BEFORE favored side selection.
-    let d = spot.drift_bps;
-    let abs_d = d.abs();
-    if !(abs_d >= DRIFT_MIN_BPS && abs_d <= DRIFT_MAX_BPS) {
-        return Err(GateFail::DriftOutOfRange);
+    let snap = var_snap.ok_or(GateFail::VarMissing)?;
+    if snap.n_obs < 60 {
+        return Err(GateFail::VarTooFewObs);
     }
-    if d == 0.0 {
-        return Err(GateFail::DriftZero);
-    }
-    // Drift sign selects favored side: positive => Up, negative => Down.
-    let favored_side = if d > 0.0 { Side::Up } else { Side::Down };
+
+    let favored_side = if snap.p_up >= snap.p_down {
+        Side::Up
+    } else {
+        Side::Down
+    };
+    let p_favored = if favored_side == Side::Up {
+        snap.p_up
+    } else {
+        snap.p_down
+    };
 
     let ask_snap = match favored_side {
         Side::Up => best_ask_up.ok_or(GateFail::AskMissing)?,
@@ -2607,46 +2675,27 @@ fn eval_signal(
     };
 
     let best_ask = ask_snap.price;
-    if best_ask > PRICE_CEILING {
-        return Err(GateFail::AskCeiling);
+
+    if !(best_ask > 0.0 && best_ask < 1.0) {
+        return Err(GateFail::AskMissing);
     }
-
-    let fair = match favored_side {
-        Side::Up => fair_price_up(d, tau_s, BTC_5M_PARAMS),
-        Side::Down => fair_price_down(d, tau_s, BTC_5M_PARAMS),
-    }
-    .ok_or(GateFail::FairNone)?;
-
-    let edge = fair - best_ask;
-
-    let req = required_edge(tau_s_i64, edge_gate);
-    if edge < req {
-        return Err(GateFail::EdgeTooSmall);
+    let b = (1.0 - best_ask) / best_ask;
+    let kelly_f = (b * p_favored - (1.0 - p_favored)) / b;
+    if kelly_f <= KELLY_MIN_EDGE {
+        return Err(GateFail::KellyBelowMin);
     }
 
     Ok(SignalEval {
         favored_side,
         best_ask,
-        fair_price: fair,
-        edge,
+        p_favored,
+        kelly_f,
     })
 }
 
 #[cfg(test)]
 mod gating_tests {
     use super::*;
-
-    fn spot(drift_bps: f64, kline_start_ms: u64, observed_at_ms: u64) -> SpotPriceSnapshot {
-        SpotPriceSnapshot {
-            candle_open_price: 100.0,
-            last_price: 100.0,
-            drift_bps,
-            kline_start_ms,
-            observed_at_ms,
-            last_trade_wall_ms: observed_at_ms,
-            last_kline_wall_ms: observed_at_ms,
-        }
-    }
 
     fn ask(side: UpDownSide, price: f64, observed_at_ms: u64) -> BestAskSnapshot {
         BestAskSnapshot {
@@ -2658,7 +2707,29 @@ mod gating_tests {
         }
     }
 
-    /// Isolate drift/tau/ask unit tests from edge + pace gates.
+    fn var_snap_favor_up_strong() -> VarSiSnapshot {
+        VarSiSnapshot {
+            p_up: 0.58,
+            p_down: 0.42,
+            raw_score: 0.0,
+            n_obs: 60,
+            active_si_count: 1,
+            n_si_candidates: 1,
+        }
+    }
+
+    fn var_snap_favor_down_strong() -> VarSiSnapshot {
+        VarSiSnapshot {
+            p_up: 0.42,
+            p_down: 0.58,
+            raw_score: 0.0,
+            n_obs: 60,
+            active_si_count: 1,
+            n_si_candidates: 1,
+        }
+    }
+
+    /// Kelly gate uses VAR probs + ask; edge_gate is unused in eval_signal for now.
     fn gates_off() -> EdgeGateParams {
         EdgeGateParams {
             edge_floor: 0.0,
@@ -2672,17 +2743,14 @@ mod gating_tests {
 
     #[test]
     fn gate_slug_format() {
-        let now = 1_000_000;
-        let s = spot(3.0, 1_700_000_000_000, now);
-        let a_up = ask(UpDownSide::Up, 0.5, now);
+        let a_up = ask(UpDownSide::Up, 0.5, 1_000_000);
+        let v = var_snap_favor_up_strong();
         let err = eval_signal(
             "eth-updown-5m-1700000000",
-            Some(1_700_000_000),
-            &s,
             Some(&a_up),
             None,
             300,
-            now,
+            Some(&v),
             gates_off(),
         )
         .unwrap_err();
@@ -2690,223 +2758,83 @@ mod gating_tests {
     }
 
     #[test]
-    fn eval_ignores_spot_and_ask_observed_age() {
-        let now: u64 = 1_000_000;
-        let old = now.saturating_sub(60_000);
-        let s = spot(3.0, 1_700_000_000_000, old);
-        let a_up = ask(UpDownSide::Up, 0.49, old);
-        let a_down = ask(UpDownSide::Down, 0.49, old);
-        let eval = eval_signal(
-            "btc-updown-5m-1700000000",
-            Some(1_700_000_000),
-            &s,
-            Some(&a_up),
-            Some(&a_down),
-            TAU_MAX_S,
-            now,
-            gates_off(),
-        )
-        .expect("stale observed_at timestamps should not block eval");
-        assert_eq!(eval.favored_side, Side::Up);
-    }
-
-    #[test]
-    fn gate_drift_before_favored_side() {
+    fn gate_var_missing() {
         let now = 1_000_000;
-        let s = spot(f64::NAN, 1_700_000_000_000, now);
-        let a_up = ask(UpDownSide::Up, 0.5, now);
-        assert_eq!(
-            eval_signal(
-                "btc-updown-5m-1700000000",
-                Some(1_700_000_000),
-                &s,
-                Some(&a_up),
-                None,
-                TAU_MAX_S,
-                now,
-                gates_off(),
-            )
-            .unwrap_err(),
-            GateFail::DriftOutOfRange
-        );
-    }
-
-    #[test]
-    fn gate_drift_positive_buys_up() {
-        // Positive drift => favored side Up; uses Up ask for edge.
-        let now = 1_000_000;
-        let s = spot(3.0, 1_700_000_000_000, now);
-        let a_up = ask(UpDownSide::Up, 0.49, now);
-        let a_down = ask(UpDownSide::Down, 0.49, now);
-        let eval = eval_signal(
-            "btc-updown-5m-1700000000",
-            Some(1_700_000_000),
-            &s,
-            Some(&a_up),
-            Some(&a_down),
-            TAU_MAX_S,
-            now,
-            gates_off(),
-        )
-        .expect("positive drift should evaluate");
-        assert_eq!(eval.favored_side, Side::Up);
-        assert!((eval.best_ask - 0.49).abs() < 1e-12);
-    }
-
-    #[test]
-    fn gate_drift_negative_buys_down() {
-        // Negative drift => favored side Down; uses Down ask and `fair_price_down(d)`.
-        let now = 1_000_000;
-        let s = spot(-3.0, 1_700_000_000_000, now);
-        let a_up = ask(UpDownSide::Up, 0.49, now);
-        let a_down = ask(UpDownSide::Down, 0.49, now);
-        let eval = eval_signal(
-            "btc-updown-5m-1700000000",
-            Some(1_700_000_000),
-            &s,
-            Some(&a_up),
-            Some(&a_down),
-            TAU_MAX_S,
-            now,
-            gates_off(),
-        )
-        .expect("negative drift should evaluate Down side");
-        assert_eq!(eval.favored_side, Side::Down);
-        assert!((eval.best_ask - 0.49).abs() < 1e-12);
-        // Mirror identity: fair_down(d) == 1 - fair_up(d) for the same d.
-        assert!(eval.fair_price > 0.5);
-    }
-
-    #[test]
-    fn gate_drift_zero_rejected_explicitly() {
-        let now = 1_000_000;
-        // Choose a non-zero magnitude that would otherwise pass; force drift==0.
-        let s = spot(0.0, 1_700_000_000_000, now);
-        let a_up = ask(UpDownSide::Up, 0.5, now);
-        let a_down = ask(UpDownSide::Down, 0.5, now);
-        // Drift==0 is rejected explicitly.
-        let err = eval_signal(
-            "btc-updown-5m-1700000000",
-            Some(1_700_000_000),
-            &s,
-            Some(&a_up),
-            Some(&a_down),
-            TAU_MAX_S,
-            now,
-            gates_off(),
-        )
-        .unwrap_err();
-        assert_eq!(err, GateFail::DriftZero);
-    }
-
-    #[test]
-    fn gate_uses_favored_side_ask_for_price_ceiling() {
-        let now = 1_000_000;
-
-        // Positive drift, Up ask above ceiling => AskCeiling.
-        let s_pos = spot(3.0, 1_700_000_000_000, now);
-        let up_high = ask(UpDownSide::Up, 0.995, now);
-        let down_ok = ask(UpDownSide::Down, 0.40, now);
-        let err = eval_signal(
-            "btc-updown-5m-1700000000",
-            Some(1_700_000_000),
-            &s_pos,
-            Some(&up_high),
-            Some(&down_ok),
-            TAU_MAX_S,
-            now,
-            gates_off(),
-        )
-        .unwrap_err();
-        assert_eq!(err, GateFail::AskCeiling);
-
-        // Negative drift, Down ask above ceiling => AskCeiling (Down is favored now).
-        let s_neg = spot(-3.0, 1_700_000_000_000, now);
-        let down_high = ask(UpDownSide::Down, 0.995, now);
-        let up_ok = ask(UpDownSide::Up, 0.40, now);
-        let err = eval_signal(
-            "btc-updown-5m-1700000000",
-            Some(1_700_000_000),
-            &s_neg,
-            Some(&up_ok),
-            Some(&down_high),
-            TAU_MAX_S,
-            now,
-            gates_off(),
-        )
-        .unwrap_err();
-        assert_eq!(err, GateFail::AskCeiling);
-
-        // Negative drift, Down ask passes while Up ask is over-ceiling => evaluation succeeds on Down.
-        let eval = eval_signal(
-            "btc-updown-5m-1700000000",
-            Some(1_700_000_000),
-            &s_neg,
-            Some(&up_high),
-            Some(&down_ok),
-            TAU_MAX_S,
-            now,
-            gates_off(),
-        )
-        .expect("negative drift with valid Down ask should evaluate");
-        assert_eq!(eval.favored_side, Side::Down);
-        assert!((eval.best_ask - 0.40).abs() < 1e-12);
-    }
-
-    #[test]
-    fn eval_negative_drift_ok_with_old_down_ask_timestamp() {
-        let now = 1_000_000;
-        let s = spot(-3.0, 1_700_000_000_000, now);
-        let a_up_fresh = ask(UpDownSide::Up, 0.49, now);
-        let a_down_old = ask(UpDownSide::Down, 0.49, now.saturating_sub(60_000u64));
-        let eval = eval_signal(
-            "btc-updown-5m-1700000000",
-            Some(1_700_000_000),
-            &s,
-            Some(&a_up_fresh),
-            Some(&a_down_old),
-            TAU_MAX_S,
-            now,
-            gates_off(),
-        )
-        .expect("old Down ask observed_at should not block eval");
-        assert_eq!(eval.favored_side, Side::Down);
-    }
-
-    #[test]
-    fn gate_negative_drift_missing_down_ask_is_ask_missing() {
-        // Down is favored; if Down ask is absent, expect AskMissing even with Up present.
-        let now = 1_000_000;
-        let s = spot(-3.0, 1_700_000_000_000, now);
         let a_up = ask(UpDownSide::Up, 0.49, now);
         let err = eval_signal(
             "btc-updown-5m-1700000000",
-            Some(1_700_000_000),
-            &s,
             Some(&a_up),
             None,
-            TAU_MAX_S,
-            now,
+            240,
+            None,
             gates_off(),
         )
         .unwrap_err();
-        assert_eq!(err, GateFail::AskMissing);
+        assert_eq!(err, GateFail::VarMissing);
     }
 
     #[test]
-    fn gate_tau_out_of_range() {
+    fn gate_var_too_few_obs() {
         let now = 1_000_000;
-        let s = spot(3.0, 1_700_000_000_000, now);
-        let a_up = ask(UpDownSide::Up, 0.5, now);
+        let a_up = ask(UpDownSide::Up, 0.49, now);
+        let v = VarSiSnapshot {
+            p_up: 0.6,
+            p_down: 0.4,
+            raw_score: 0.0,
+            n_obs: 59,
+            active_si_count: 1,
+            n_si_candidates: 1,
+        };
+        let err = eval_signal(
+            "btc-updown-5m-1700000000",
+            Some(&a_up),
+            None,
+            240,
+            Some(&v),
+            gates_off(),
+        )
+        .unwrap_err();
+        assert_eq!(err, GateFail::VarTooFewObs);
+    }
+
+    #[test]
+    fn gate_kelly_below_min() {
+        let now = 1_000_000;
+        let a_up = ask(UpDownSide::Up, 0.49, now);
+        let a_down = ask(UpDownSide::Down, 0.49, now);
+        // Favored Up (tie-break), p_favored=0.494 => Kelly below KELLY_MIN_EDGE at ask 0.49.
+        let v = VarSiSnapshot {
+            p_up: 0.494,
+            p_down: 0.493,
+            raw_score: 0.0,
+            n_obs: 60,
+            active_si_count: 1,
+            n_si_candidates: 1,
+        };
+        let err = eval_signal(
+            "btc-updown-5m-1700000000",
+            Some(&a_up),
+            Some(&a_down),
+            240,
+            Some(&v),
+            gates_off(),
+        )
+        .unwrap_err();
+        assert_eq!(err, GateFail::KellyBelowMin);
+    }
+
+    #[test]
+    fn gate_tau_below_one_is_out_of_range() {
+        let now = 1_000_000;
+        let a_up = ask(UpDownSide::Up, 0.49, now);
+        let v = var_snap_favor_up_strong();
         assert_eq!(
             eval_signal(
                 "btc-updown-5m-1700000000",
-                Some(1_700_000_000),
-                &s,
                 Some(&a_up),
                 None,
-                TAU_MAX_S + 1,
-                now,
+                0,
+                Some(&v),
                 gates_off(),
             )
             .unwrap_err(),
@@ -2915,100 +2843,96 @@ mod gating_tests {
     }
 
     #[test]
-    fn gate_tau_well_above_window_is_out_of_range() {
+    fn gate_tau_full_window_ok_with_var() {
         let now = 1_000_000;
-        let s = spot(3.0, 1_700_000_000_000, now);
         let a_up = ask(UpDownSide::Up, 0.49, now);
-        let err = eval_signal(
-            "btc-updown-5m-1700000000",
-            Some(1_700_000_000),
-            &s,
-            Some(&a_up),
-            None,
-            800,
-            now,
-            gates_off(),
-        )
-        .unwrap_err();
-        assert_eq!(err, GateFail::TauOutOfRange);
-    }
-
-    #[test]
-    fn gate_bucket_mismatch_is_nonfatal_signal_fail() {
-        let now = 1_000_000;
-        let s = spot(3.0, 1_700_000_001_000, now);
-        let a_up = ask(UpDownSide::Up, 0.5, now);
-        let err = eval_signal(
-            "btc-updown-5m-1700000000",
-            Some(1_700_000_000),
-            &s,
-            Some(&a_up),
-            None,
-            TAU_MAX_S,
-            now,
-            gates_off(),
-        )
-        .unwrap_err();
-        assert_eq!(
-            err,
-            GateFail::BucketMismatch {
-                slug_ts: 1_700_000_000,
-                kline_start_ms: 1_700_000_001_000
-            }
-        );
-    }
-
-    #[test]
-    fn pace_ahead_of_window_requires_higher_edge() {
-        let now = 1_000_000;
-        // Keep fair near 0.50 so (fair - 0.02) stays under the ask ceiling.
-        let s = spot(0.1, 1_700_000_000_000, now);
-        let tau = 210_i64;
-        let fair = fair_price_up(0.1, tau as f64, BTC_5M_PARAMS).expect("fair");
-        let ask_px = fair - 0.02;
-        let a_up = ask(UpDownSide::Up, ask_px, now);
         let a_down = ask(UpDownSide::Down, 0.49, now);
-        let ahead = EdgeGateParams {
-            edge_floor: 0.01,
-            pace_slope: 5.0,
-            pace_r_normal: 1.0,
-            pace_r_boost: 1.0,
-            buy_count: 6,
-            max_buys: 7,
-        };
-        let err = eval_signal(
-            "btc-updown-5m-1700000000",
-            Some(1_700_000_000),
-            &s,
-            Some(&a_up),
-            Some(&a_down),
-            tau,
-            now,
-            ahead,
-        )
-        .unwrap_err();
-        assert_eq!(err, GateFail::EdgeTooSmall);
-
-        let on_pace = EdgeGateParams {
-            edge_floor: 0.01,
-            pace_slope: 5.0,
-            pace_r_normal: 1.0,
-            pace_r_boost: 1.0,
-            buy_count: 0,
-            max_buys: 7,
-        };
+        let v = var_snap_favor_up_strong();
         let ev = eval_signal(
             "btc-updown-5m-1700000000",
-            Some(1_700_000_000),
-            &s,
             Some(&a_up),
             Some(&a_down),
-            tau,
-            now,
-            on_pace,
+            800,
+            Some(&v),
+            gates_off(),
         )
-        .expect("same raw edge passes when not ahead on the spend curve");
+        .expect("tau has no upper bound in eval_signal");
         assert_eq!(ev.favored_side, Side::Up);
+    }
+
+    #[test]
+    fn eval_ignores_ask_observed_age() {
+        let now: u64 = 1_000_000;
+        let old = now.saturating_sub(60_000);
+        let a_up = ask(UpDownSide::Up, 0.49, old);
+        let a_down = ask(UpDownSide::Down, 0.49, old);
+        let v = var_snap_favor_up_strong();
+        let eval = eval_signal(
+            "btc-updown-5m-1700000000",
+            Some(&a_up),
+            Some(&a_down),
+            240,
+            Some(&v),
+            gates_off(),
+        )
+        .expect("stale observed_at timestamps should not block eval");
+        assert_eq!(eval.favored_side, Side::Up);
+    }
+
+    #[test]
+    fn gate_var_favors_up_uses_up_ask() {
+        let now = 1_000_000;
+        let a_up = ask(UpDownSide::Up, 0.49, now);
+        let a_down = ask(UpDownSide::Down, 0.49, now);
+        let v = var_snap_favor_up_strong();
+        let eval = eval_signal(
+            "btc-updown-5m-1700000000",
+            Some(&a_up),
+            Some(&a_down),
+            240,
+            Some(&v),
+            gates_off(),
+        )
+        .expect("eval");
+        assert_eq!(eval.favored_side, Side::Up);
+        assert!((eval.best_ask - 0.49).abs() < 1e-12);
+        assert!(eval.kelly_f > KELLY_MIN_EDGE);
+    }
+
+    #[test]
+    fn gate_var_favors_down_uses_down_ask() {
+        let now = 1_000_000;
+        let a_up = ask(UpDownSide::Up, 0.49, now);
+        let a_down = ask(UpDownSide::Down, 0.49, now);
+        let v = var_snap_favor_down_strong();
+        let eval = eval_signal(
+            "btc-updown-5m-1700000000",
+            Some(&a_up),
+            Some(&a_down),
+            240,
+            Some(&v),
+            gates_off(),
+        )
+        .expect("eval");
+        assert_eq!(eval.favored_side, Side::Down);
+        assert!((eval.best_ask - 0.49).abs() < 1e-12);
+    }
+
+    #[test]
+    fn gate_down_favored_missing_down_ask_is_ask_missing() {
+        let now = 1_000_000;
+        let a_up = ask(UpDownSide::Up, 0.49, now);
+        let v = var_snap_favor_down_strong();
+        let err = eval_signal(
+            "btc-updown-5m-1700000000",
+            Some(&a_up),
+            None,
+            240,
+            Some(&v),
+            gates_off(),
+        )
+        .unwrap_err();
+        assert_eq!(err, GateFail::AskMissing);
     }
 
     #[test]

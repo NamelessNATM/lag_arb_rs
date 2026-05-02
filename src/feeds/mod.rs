@@ -6,6 +6,7 @@ pub use crate::polymarket::market_manager as polymarket_market_manager;
 
 pub mod binance_spot;
 pub mod binance_ofi;
+pub use binance_ofi::BinanceOfiFeed;
 pub mod binance_vpin;
 pub mod binance_hawkes_kappa;
 pub mod binance_markov;

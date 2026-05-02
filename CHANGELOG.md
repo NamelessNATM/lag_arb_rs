@@ -1,3 +1,30 @@
+## [2026-05-02] — Replace drift model with VAR/SI signal (strategy wiring)
+
+**Type:** Strategy  
+**File(s):** `src/strategy.rs`, `src/main.rs` (or `src/bin/bot.rs`)
+
+### What changed
+
+Replaced the Gaussian drift model (`fair_price_up/down`, `DRIFT_MIN/MAX_BPS`, `BTC_5M_PARAMS`)
+with the VAR/SI combiner as the sole direction selector and gating mechanism. `p_favored` from
+`VarSiSnapshot` now selects Up/Down; a fractional Kelly criterion (`kelly_f > KELLY_MIN_EDGE = 0.01`)
+replaces the static ask ceiling and required-edge gate. The first-minute block is removed — the bot
+now trades the full 5-minute window (`tau >= 1s`). A liquidity depth pre-check (`>= 5 shares at
+best ask`) was added to `execute_buy()` before FAK submission.
+
+### Why
+
+Gaussian drift alone delivers ~53% directional accuracy and a static edge ceiling blind to
+order-flow state. The VAR model captures cross-signal autocorrelations across OFI, VPIN, Hawkes,
+Markov, and SI features. Kelly gating creates a dynamic ask ceiling proportional to actual win
+probability. The liquidity gate addresses the 93.73% FAK kill rate observed from stale/empty book levels.
+
+### Result
+
+Fill in after N=50+ paper trades: WR, PnL/trade, gate-fail distribution.
+
+---
+
 ## [2026-05-02] — VAR-SI REST backfill reduced from 2016 to 480 bars
 
 **Type:** Robustness  
