@@ -1,3 +1,61 @@
+## [2026-05-02] — Signal stack investigation & forward plan (microstructure replacement)
+
+**Type:** Investigation / Strategy  
+**File(s):** No code changed in this thread
+
+### What we learned about the current bot
+
+The drift + Gaussian fair price model has two compounding failures:
+
+1. **Directional signal has no edge.** Drift (price move since candle open) is not predictive at 5m resolution. Autocorrelation on 90 days / 25,914 candles of Binance BTCUSDT 5m data showed return autocorrelation at lag 1 of +0.0011 — statistically indistinguishable from zero. BTC at 5m is weakly mean-reverting, not momentum-following. The drift signal bets with momentum; it is structurally wrong.
+
+2. **Gaussian fair price yields uncompetitive order prices.** When intra-candle drift is large, the Gaussian CDF outputs fair values of 0.65–0.75+. The edge gate then requires asks at those levels while the market trades at 0.44–0.49. The bot submits orders 15–20 cents below market and they do not fill.
+
+### What live order logs confirmed
+
+Analysis of 550 rows across `orders_2026-05-01.csv` and `orders_2026-05-02.csv` under `state/logs/live/phase5/`:
+
+- Total FAK attempts: 540; filled (`response_status == live`): 236 — **43.7%** fill rate; failed (`live_err`): 304 — **56.3%**.
+- Median `submitted_price` on failed orders: **0.30**; on filled: **0.46** (filled orders **+0.08** closer to market).
+
+On 303 `live_err` rows: **284/303 (93.73%)** with error `"no orders found to match with FAK order"`; remainder mostly invalid amount / min size. Conclusion: the fill problem is **not** queue position or latency — the signal prices so far from market that the matcher finds no counterparties. At competitive prices (0.46–0.49) observed fill rates are **62–68%**; execution is fine; **signal is the bottleneck.**
+
+| Price bucket | Filled | Failed | Fill rate |
+|--------------|--------|--------|-----------|
+| 0.46–0.48    | 51     | 31     | 62%       |
+| 0.48–0.49    | 37     | 21     | 64%       |
+| ≥ 0.49       | 44     | 21     | 68%       |
+
+### Replacement direction
+
+A **five-layer statistical signal stack** sourced from Binance microstructure only. Direction (UP or DOWN) feeds the existing execution layer at the **live best ask** — **no fair price model, no drift**; submit at market price on every signal fire.
+
+**Formula 1 — OFI (order flow imbalance):** Binance depth WS (top 5 levels). Per-event discrete BBO change formula \(e_n\) with top-level terms; sum levels 3–5 with weights [1.0, 0.5, 0.25, 0.125, 0.0625]; aggregate per completed 5m bucket; Z-score vs rolling 5m mean/variance. Output ~(-10, +10). Standalone ~53% directional — insufficient alone.
+
+**Formula 2 — VPIN:** Binance `aggTrades` WS; side-classified volume; equal-volume buckets \(V\) (~1% of avg 5m volume); VPIN = rolling mean of \(|V_{buy}-V_{sell}|/V\) over last 50 buckets. Output 0–1. **Gate on OFI:** e.g. OFI UP + VPIN > 80th pct → execute; OFI UP + VPIN < 50th pct → reject.
+
+**Formula 3A — Hawkes (branching ratio):** Trade arrivals from `aggTrades`; \(\lambda(t)=\mu+\sum \alpha_i \exp(-\beta_i(t-s))\); branching ratio \(n=\alpha/\beta\). Low \(n\) → fade; high → follow through. **MLE off critical path**, rolling window, cached at signal time.
+
+**Formula 3B — κ (Avellaneda–Stoikov):** From order book; \(\lambda(\delta)=A\exp(-\kappa\delta)\); high κ range-bound, low/falling κ breakout. **Same implementation thread as 3A.**
+
+**Formula 4 — Markov transition matrix:** Rolling Binance 5m kline closes; quantize log-returns into 5 states (severe/moderate down, neutral, moderate/severe up); build 5×5 \(P\) from rolling 24h–7d; at candle close, \(P(\text{next UP})=p_{i4}+p_{i5}\), \(P(\text{next DOWN})=p_{i1}+p_{i2}\). Empirical note (90d): after 3× DOWN streak, \(P(\text{next UP})=0.568\) (\(n=1{,}631\)). **Prior layer** — weak prior needs stronger microstructure confirmation; strong prior (>0.58) can allow weaker OFI confirmation.
+
+**Formula 5 — VAR combiner:** \(y_t = \sum A_k y_{t-k} + c + \varepsilon\) with \(y_t = [\text{OFI}, \text{VPIN}, \kappa, n, \text{markov\_prior}, \text{direction}]\). VARX-Lasso on rolling window. **Final probability** above threshold → execute. **Implement after** all atomic signals are live.
+
+**Formula 6 — Separation Index (SI):** On rolling 5m klines, \(SI=(\text{Med}_+ - \text{Med}_-) / (P84_- - \text{Med}_-)\) for SMA, Bollinger, CCI, CMF, ROC across lookbacks; rank; only features above SI threshold enter VAR. **Same thread as Formula 5.**
+
+### Thread plan (build order)
+
+1. OFI — depth WS + aggregation + Z-score.  
+2. VPIN — `aggTrades` + volume buckets.  
+3. Hawkes + κ — MLE off path + cache.  
+4. Markov — rolling \(P\) + prior query.  
+5. VAR + SI — combiner after 1–4 are live.
+
+**Ops:** All threads ship to live directly (no paper trading for this stack). Each order log row must record **which signals fired and at what values** for debugging.
+
+---
+
 ## [2026-05-02] — Gate "Live order placed" log and edge stats on successful lot commit
 
 **Type:** Robustness / Error Handling
