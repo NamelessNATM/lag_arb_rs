@@ -1,3 +1,36 @@
+## [2026-05-02] — VPIN feed (Formula 2)
+
+**Type:** Strategy / Instrumentation  
+**File(s):** `src/feeds/binance_vpin.rs` (new), `src/feeds/mod.rs`, `src/status.rs`, `src/tui.rs`
+
+### What changed
+
+Added `BinanceVpinFeed` — subscribes to `btcusdt@aggTrade`, classifies each trade as
+buy (`buyer_is_maker=false`) or sell, fills equal-volume buckets of 8 BTC (~1% of
+avg BTCUSDT 5m volume), and on each bucket close computes
+`|buy_vol - sell_vol| / V`. VPIN is the rolling mean of the last 50 such values;
+`vpin_pctile` ranks the current VPIN against a 200-bucket history. Emits
+`VpinSnapshot` (`bucket_seq`, `vpin`, `vpin_pctile`, `n_buckets`) on a broadcast
+channel. Added `vpin: Option<f64>` and `vpin_pctile: Option<f64>` to
+`StatusSnapshot`. TUI renders `OFI {norm} | VPIN {val} ({pct}p)` in the algo gates
+panel.
+
+### Why
+
+Second atomic signal in the microstructure stack. The classic PIN model (Easley et
+al. 1996) requires MLE over full sessions — too slow for 5m execution. VPIN
+replaces calendar time with volume time, reducing to a streaming accumulator with
+O(1) cost per trade and no parameter estimation. Gates on OFI: OFI direction +
+VPIN > 80th pct → execute; VPIN < 50th pct → reject. Strategy wiring is a separate
+thread.
+
+### Result
+
+`cargo build` clean. Feed compiles and is importable. VPIN displays as `—` in TUI
+until the feed is wired and started. Next thread: Hawkes + κ.
+
+---
+
 ## [2026-05-02] — OFI feed + StatusSnapshot/TUI prep
 
 **Type:** Strategy / Instrumentation  
@@ -26,8 +59,8 @@ signals (VPIN, Hawkes, Markov, VAR) gate on.
 ### Result
 
 `cargo build` clean. Feed compiles and is importable. OFI norm displays as `—` in
-TUI until the feed is started and strategy wiring is complete. Next thread: VPIN
-feed (`aggTrades` + volume buckets).
+TUI until the feed is started and strategy wiring is complete. VPIN feed: see
+section above (Formula 2).
 
 ---
 

@@ -425,6 +425,13 @@ fn render_algo_gates(area: Rect, f: &mut Frame<'_>, s: &StatusSnapshot) {
         .ofi_norm
         .map(|v| format!("{v:+.2}"))
         .unwrap_or_else(|| "—".to_string());
+    let vpin = s.vpin.unwrap_or(f64::NAN);
+    let vpin_pctile = s.vpin_pctile.unwrap_or(f64::NAN);
+    let vpin_str = if vpin.is_nan() && vpin_pctile.is_nan() {
+        "—".to_string()
+    } else {
+        format!("{vpin:.3} ({vpin_pctile:.0}p)")
+    };
     let tau = s.time_left_s.map(|t| format!("{t}s")).unwrap_or_else(|| "—".to_string());
 
     let gate = |ok: bool| -> Span<'static> {
@@ -438,7 +445,7 @@ fn render_algo_gates(area: Rect, f: &mut Frame<'_>, s: &StatusSnapshot) {
     let reason = s.gate_fail_reason.clone().unwrap_or_else(|| "—".to_string());
 
     let lines = vec![
-        Line::from(format!("Signal: OFI {ofi} | Tau {tau}")),
+        Line::from(format!("Signal: OFI {ofi} | VPIN {vpin_str} | Tau {tau}")),
         Line::from(vec![
             Span::raw("Gates : OFI["),
             gate(s.drift_ok),

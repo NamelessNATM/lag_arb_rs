@@ -6,6 +6,8 @@ pub use crate::polymarket::market_manager as polymarket_market_manager;
 
 pub mod binance_spot;
 pub mod binance_ofi;
+pub mod binance_vpin;
+pub use binance_vpin::{BinanceVpinFeed, VpinSnapshot};
 pub use binance_spot::ClosedKline;
 pub mod polymarket_book;
 
